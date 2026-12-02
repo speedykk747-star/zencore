@@ -1,28 +1,22 @@
+import crypto from 'node:crypto';
 import * as storageService from './storageService.js';
-
-/**
- * JARVIS Core — Tool Registry
- *
- * Defines vendor-neutral JSON tool declarations (compatible with Gemini / OpenAI function calling)
- * alongside validated server-side handlers backed by storageService.js.
- */
 
 export const TOOL_SCHEMAS = [
   {
     name: 'save_memory',
     description:
-      'Persist a durable user preference, personal fact, or operational note into JARVIS memory storage.',
+      'Persist a durable fact, preference, project detail, or context note into long-term memory.',
     parameters: {
       type: 'object',
       properties: {
         category: {
           type: 'string',
           enum: ['preferences', 'work', 'personal', 'system', 'general'],
-          description: 'Logical memory bucket for organizing saved facts.',
+          description: 'Semantic bucket for the memory record.',
         },
         fact: {
           type: 'string',
-          description: 'Concise factual statement to remember for future sessions.',
+          description: 'Concise factual statement to remember.',
         },
       },
       required: ['category', 'fact'],
@@ -30,8 +24,7 @@ export const TOOL_SCHEMAS = [
   },
   {
     name: 'create_task',
-    description:
-      'Create an actionable task with a title, priority level, and optional target due date.',
+    description: 'Create an actionable task or reminder in the persistent task queue.',
     parameters: {
       type: 'object',
       properties: {
@@ -42,138 +35,342 @@ export const TOOL_SCHEMAS = [
         priority: {
           type: 'string',
           enum: ['high', 'medium', 'low'],
-          description: 'Execution urgency of the task.',
+          description: 'Urgency level of the task.',
         },
         due_date: {
           type: 'string',
-          description: 'Optional ISO date (YYYY-MM-DD) or natural due label.',
+          description: 'Optional ISO date (YYYY-MM-DD) or natural label.',
         },
       },
-      required: ['title', 'priority'],
+      required: ['title'],
+    },
+  },
+  {
+    name: 'complete_task',
+    description: 'Mark an existing task as completed using its task ID.',
+    parameters: {
+      type: 'object',
+      properties: {
+        task_id: {
+          type: 'string',
+          description: 'Unique identifier of the task (e.g. tsk_1234abcd).',
+        },
+      },
+      required: ['task_id'],
     },
   },
   {
     name: 'get_briefing',
     description:
-      'Compile a proactive operational briefing from current pending tasks and recent stored memories.',
+      'Retrieve a structured operational briefing summarizing pending tasks, priority items, and recent memories.',
     parameters: {
       type: 'object',
       properties: {},
-      required: [],
+    },
+  },
+  {
+    name: 'get_weather',
+    description:
+      'Get current live weather and today forecast for any city using Open-Meteo (defaults to Chennai if omitted).',
+    parameters: {
+      type: 'object',
+      properties: {
+        city: {
+          type: 'string',
+          description: 'City name, e.g. "Chennai", "Bengaluru", "Tokyo". Defaults to Chennai.',
+        },
+      },
+    },
+  },
+  {
+    name: 'search_wikipedia',
+    description:
+      'Look up encyclopedic facts, people, concepts, history, or technical topics on Wikipedia.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Topic or entity name to look up on Wikipedia.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'web_search',
+    description:
+      'Search the live web for current events, news, prices, sports, or general real-time information without API rate caps.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search query string.',
+        },
+      },
+      required: ['query'],
     },
   },
 ];
 
-export const TOOL_HANDLERS = {
-  async save_memory(args = {}) {
-    const category = typeof args.category === 'string' && args.category.trim() ? args.category : 'general';
-    const fact = typeof args.fact === 'string' ? args.fact.trim() : '';
-    if (!fact) {
-      throw new Error('save_memory requires a non-empty fact string.');
-    }
-    const saved = await storageService.addMemory({ category, fact });
-    return {
-      saved: true,
-      memory: saved,
-    };
-  },
-
-  async create_task(args = {}) {
-    const title = typeof args.title === 'string' ? args.title.trim() : '';
-    const priority = typeof args.priority === 'string' ? args.priority.trim().toLowerCase() : 'medium';
-    const due_date = typeof args.due_date === 'string' && args.due_date.trim() ? args.due_date.trim() : null;
-    if (!title) {
-      throw new Error('create_task requires a non-empty title.');
-    }
-    const created = await storageService.addTask({ title, priority, due_date });
-    return {
-      created: true,
-      task: created,
-    };
-  },
-
-  async get_briefing() {
-    const state = await storageService.getState();
-    const pendingTasks = state.tasks.filter((t) => t.status !== 'completed');
-    const priorityWeight = { high: 0, medium: 1, low: 2 };
-    const sortedPending = [...pendingTasks].sort(
-      (a, b) => (priorityWeight[a.priority] ?? 3) - (priorityWeight[b.priority] ?? 3),
-    );
-    const highPriority = sortedPending.filter((t) => t.priority === 'high');
-    const recentMemories = state.memories.slice(0, 5);
-
-    const lines = [];
-    lines.push(
-      `Operational Briefing — ${pendingTasks.length} pending task${pendingTasks.length === 1 ? '' : 's'} (${highPriority.length} high priority) and ${state.memories.length} stored memor${state.memories.length === 1 ? 'y' : 'ies'}.`,
-    );
-
-    if (sortedPending.length > 0) {
-      lines.push('');
-      lines.push('Priority Queue:');
-      sortedPending.slice(0, 5).forEach((task, idx) => {
-        const dueText = task.due_date ? ` · due ${task.due_date}` : '';
-        lines.push(`${idx + 1}. [${task.priority.toUpperCase()}] ${task.title}${dueText}`);
-      });
-    } else {
-      lines.push('');
-      lines.push('Priority Queue: All clear — no pending tasks.');
-    }
-
-    if (recentMemories.length > 0) {
-      lines.push('');
-      lines.push('Active Context Memories:');
-      recentMemories.slice(0, 3).forEach((mem) => {
-        lines.push(`- (${mem.category}) ${mem.fact}`);
-      });
-    }
-
-    return {
-      generatedAt: new Date().toISOString(),
-      pendingCount: pendingTasks.length,
-      highPriorityCount: highPriority.length,
-      memoryCount: state.memories.length,
-      pendingTasks: sortedPending,
-      recentMemories,
-      briefingText: lines.join('\n'),
-    };
-  },
+const WEATHER_CODES = {
+  0: 'Clear sky',
+  1: 'Mainly clear',
+  2: 'Partly cloudy',
+  3: 'Overcast',
+  45: 'Fog',
+  48: 'Depositing rime fog',
+  51: 'Light drizzle',
+  53: 'Moderate drizzle',
+  55: 'Dense drizzle',
+  61: 'Slight rain',
+  63: 'Moderate rain',
+  65: 'Heavy rain',
+  80: 'Slight rain showers',
+  81: 'Moderate rain showers',
+  82: 'Violent rain showers',
+  95: 'Thunderstorm',
 };
 
-export async function executeTool(toolName, args = {}) {
-  const startedAt = Date.now();
-  const handler = TOOL_HANDLERS[toolName];
+async function fetchWeather(cityInput) {
+  const city = String(cityInput || 'Chennai').trim() || 'Chennai';
+  const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`;
+  const geoRes = await fetch(geoUrl, { signal: AbortSignal.timeout(5000) });
+  if (!geoRes.ok) throw new Error(`Geocoding failed (${geoRes.status})`);
+  const geoData = await geoRes.json();
+  const place = geoData.results?.[0];
+  if (!place) throw new Error(`Could not locate city "${city}".`);
 
-  if (!handler) {
-    return {
-      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      tool: String(toolName),
-      args,
-      status: 'error',
-      result: { error: `Unknown tool "${toolName}"` },
-      duration_ms: Date.now() - startedAt,
-      timestamp: new Date().toISOString(),
-    };
+  const wxUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +
+    `&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m` +
+    `&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=1`;
+
+  const wxRes = await fetch(wxUrl, { signal: AbortSignal.timeout(5000) });
+  if (!wxRes.ok) throw new Error(`Weather service returned ${wxRes.status}`);
+  const wx = await wxRes.json();
+
+  const cur = wx.current || {};
+  const daily = wx.daily || {};
+  return {
+    location: `${place.name}${place.admin1 ? `, ${place.admin1}` : ''}, ${place.country}`,
+    condition: WEATHER_CODES[cur.weather_code] || `Code ${cur.weather_code}`,
+    temperature_c: cur.temperature_2m,
+    feels_like_c: cur.apparent_temperature,
+    humidity_percent: cur.relative_humidity_2m,
+    wind_kmh: cur.wind_speed_10m,
+    today_high_c: daily.temperature_2m_max?.[0] ?? null,
+    today_low_c: daily.temperature_2m_min?.[0] ?? null,
+    rain_chance_percent: daily.precipitation_probability_max?.[0] ?? null,
+  };
+}
+
+async function fetchWikipedia(queryInput) {
+  const query = String(queryInput || '').trim();
+  if (!query) throw new Error('Wikipedia query is required.');
+
+  const headers = { 'User-Agent': 'ZEN-Personal-Assistant/1.0 (https://kkzencore.vercel.app)' };
+  const searchUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(query)}&limit=3&namespace=0&format=json`;
+  const searchRes = await fetch(searchUrl, { headers, signal: AbortSignal.timeout(5000) });
+  if (!searchRes.ok) throw new Error(`Wikipedia search failed (${searchRes.status})`);
+
+  const [, titles = [], , urls = []] = await searchRes.json();
+  if (!titles.length) {
+    return { found: false, query, message: `No Wikipedia article found for "${query}".` };
   }
 
+  const topTitle = titles[0];
+  const summaryUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle.replace(/ /g, '_'))}`;
+  const sumRes = await fetch(summaryUrl, { headers, signal: AbortSignal.timeout(5000) });
+  if (!sumRes.ok) {
+    return { found: true, title: topTitle, url: urls[0], related: titles.slice(1) };
+  }
+
+  const sum = await sumRes.json();
+  return {
+    found: true,
+    title: sum.title || topTitle,
+    description: sum.description || '',
+    extract: (sum.extract || '').slice(0, 900),
+    url: sum.content_urls?.desktop?.page || urls[0],
+    related: titles.slice(1),
+  };
+}
+
+function decodeHtmlEntities(str) {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function fetchWebSearch(queryInput) {
+  const query = String(queryInput || '').trim();
+  if (!query) throw new Error('Search query is required.');
+
   try {
-    const result = await handler(args);
+    const res = await fetch('https://html.duckduckgo.com/html/', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      body: new URLSearchParams({ q: query }).toString(),
+      signal: AbortSignal.timeout(6000),
+    });
+
+    if (res.ok) {
+      const html = await res.text();
+      const results = [];
+      const blockRegex =
+        /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
+
+      let match;
+      while ((match = blockRegex.exec(html)) !== null && results.length < 5) {
+        const rawHref = match[1];
+        const title = decodeHtmlEntities(match[2]);
+        const snippet = decodeHtmlEntities(match[3]);
+        // Unwrap DuckDuckGo redirect URL if present
+        let url = rawHref;
+        const uddgMatch = rawHref.match(/[?&]uddg=([^&]+)/);
+        if (uddgMatch) url = decodeURIComponent(uddgMatch[1]);
+        if (title && snippet) {
+          results.push({ title, snippet, url });
+        }
+      }
+
+      if (results.length > 0) {
+        return { source: 'duckduckgo-html', query, results };
+      }
+    }
+  } catch (err) {
+    console.warn('[ZEN] DuckDuckGo HTML fallback triggered:', err?.message || err);
+  }
+
+  // Automatic fallback to Wikipedia if DuckDuckGo throttles datacenter IP
+  const wikiFallback = await fetchWikipedia(query);
+  return { source: 'wikipedia-fallback', query, wikiFallback };
+}
+
+export async function generateBriefingData() {
+  const state = await storageService.getState();
+  const pending = state.tasks.filter((t) => t.status !== 'completed');
+  const highPriority = pending.filter((t) => t.priority === 'high');
+
+  const topTasks = pending.slice(0, 5).map((t) => ({
+    id: t.id,
+    title: t.title,
+    priority: t.priority,
+    due_date: t.due_date,
+  }));
+
+  const recentMemories = state.memories
+    .filter((m) => m.category !== 'system')
+    .slice(0, 4)
+    .map((m) => ({
+      id: m.id,
+      category: m.category,
+      fact: m.fact,
+    }));
+
+  const summaryLines = [
+    `Status Briefing (${new Date().toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'Asia/Kolkata',
+    })} IST):`,
+    `- Pending tasks: ${pending.length} (${highPriority.length} high priority).`,
+    topTasks.length > 0
+      ? `- Priority queue: ${topTasks.map((t) => `[${t.priority.toUpperCase()}] ${t.title}`).join('; ')}.`
+      : '- Priority queue: Clear. No pending tasks.',
+    recentMemories.length > 0
+      ? `- Active context memories: ${recentMemories.map((m) => m.fact).join(' | ')}.`
+      : '- Active context memories: None stored yet.',
+  ];
+
+  return {
+    briefingText: summaryLines.join('\n'),
+    stats: state.stats,
+    topTasks,
+    recentMemories,
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+export async function executeTool(toolName, rawArgs = {}) {
+  const startedAt = Date.now();
+  const executionId = `exec_${crypto.randomBytes(4).toString('hex')}`;
+
+  try {
+    let result;
+    switch (toolName) {
+      case 'save_memory': {
+        const saved = await storageService.addMemory({
+          category: rawArgs.category ?? 'general',
+          fact: rawArgs.fact,
+        });
+        result = { saved: true, memory: saved };
+        break;
+      }
+      case 'create_task': {
+        const created = await storageService.addTask({
+          title: rawArgs.title,
+          priority: rawArgs.priority ?? 'medium',
+          due_date: rawArgs.due_date ?? null,
+        });
+        result = { created: true, task: created };
+        break;
+      }
+      case 'complete_task': {
+        const updated = await storageService.updateTaskStatus(rawArgs.task_id, 'completed');
+        if (!updated) throw new Error(`Task ID "${rawArgs.task_id}" was not found.`);
+        result = { completed: true, task: updated };
+        break;
+      }
+      case 'get_briefing': {
+        result = await generateBriefingData();
+        break;
+      }
+      case 'get_weather': {
+        result = await fetchWeather(rawArgs.city);
+        break;
+      }
+      case 'search_wikipedia': {
+        result = await fetchWikipedia(rawArgs.query);
+        break;
+      }
+      case 'web_search': {
+        result = await fetchWebSearch(rawArgs.query);
+        break;
+      }
+      default:
+        throw new Error(`Unknown tool "${toolName}" requested.`);
+    }
+
     return {
-      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: executionId,
       tool: toolName,
-      args,
       status: 'ok',
+      args: rawArgs,
       result,
-      duration_ms: Math.max(1, Date.now() - startedAt),
+      durationMs: Date.now() - startedAt,
       timestamp: new Date().toISOString(),
     };
   } catch (err) {
     return {
-      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: executionId,
       tool: toolName,
-      args,
       status: 'error',
-      result: { error: err instanceof Error ? err.message : 'Tool execution failed.' },
-      duration_ms: Math.max(1, Date.now() - startedAt),
+      args: rawArgs,
+      result: { error: err instanceof Error ? err.message : 'Tool execution failed' },
+      durationMs: Date.now() - startedAt,
       timestamp: new Date().toISOString(),
     };
   }
