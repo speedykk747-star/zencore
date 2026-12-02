@@ -1,54 +1,25 @@
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Send, Terminal } from 'lucide-react';
+import { Mic, Radio, Send, Terminal, Volume2, VolumeX } from 'lucide-react';
 import type { ChatMessage } from '../types/jarvis';
 import { ToolExecutionCard } from './ToolExecutionCard';
 
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-}
-
-interface SpeechRecognitionResultLike {
-  isFinal: boolean;
-  length: number;
-  [index: number]: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: SpeechRecognitionResultLike;
-  };
-}
-
-interface SpeechRecognitionErrorEventLike {
-  error: string;
-}
-
-interface SpeechRecognitionLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-declare global {
-  interface Window {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  }
+interface VoiceStateProps {
+  isListening: boolean;
+  isWakeArmed: boolean;
+  isAwakeCapturing: boolean;
+  isSpeaking: boolean;
 }
 
 interface CommandConsoleProps {
   messages: ChatMessage[];
   isSending: boolean;
   onSendMessage: (text: string) => Promise<void>;
+  voiceState: VoiceStateProps;
+  liveTranscript: string;
+  isVoiceMuted: boolean;
+  onTriggerListen: () => void;
+  onToggleWakeMode: () => void;
+  onToggleMute: () => void;
 }
 
 const STARTER_PROMPTS = [
@@ -87,100 +58,24 @@ export function CommandConsole({
   messages,
   isSending,
   onSendMessage,
+  voiceState,
+  liveTranscript,
+  isVoiceMuted,
+  onTriggerListen,
+  onToggleWakeMode,
+  onToggleMute,
 }: CommandConsoleProps) {
   const [input, setInput] = useState('');
-  const [isListening, setIsListening] = useState(false);
-  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
-
-  const speechSupported =
-    typeof window !== 'undefined' &&
-    Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isSending]);
 
-  useEffect(() => {
-    return () => {
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch {
-          // ignore cleanup stop errors
-        }
-      }
-    };
-  }, []);
-
-  function toggleVoiceInput() {
-    setVoiceNotice(null);
-
-    if (!speechSupported) {
-      setVoiceNotice(
-        'Web Speech API is not supported in this browser. Type your command directly below.',
-      );
-      return;
-    }
-
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsListening(false);
-      return;
-    }
-
-    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Ctor) return;
-
-    try {
-      const recognition = new Ctor();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
-
-      const baseText = input.trim();
-
-      recognition.onresult = (event) => {
-        let transcript = '';
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          transcript += event.results[i][0].transcript;
-        }
-        const combined = baseText ? `${baseText} ${transcript.trim()}` : transcript.trim();
-        setInput(combined);
-      };
-
-      recognition.onerror = (event) => {
-        setIsListening(false);
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          setVoiceNotice('Microphone permission was denied. You can continue using text input.');
-        } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
-          setVoiceNotice(`Voice capture unavailable (${event.error}). Falling back to text input.`);
-        }
-      };
-
-      recognition.onend = () => {
-        setIsListening(false);
-      };
-
-      recognitionRef.current = recognition;
-      setIsListening(true);
-      recognition.start();
-    } catch {
-      setIsListening(false);
-      setVoiceNotice('Unable to initialize microphone capture. Type your command below.');
-    }
-  }
-
   async function submitText(text: string) {
     const trimmed = text.trim();
     if (!trimmed || isSending) return;
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsListening(false);
-    }
     setInput('');
-    setVoiceNotice(null);
     await onSendMessage(trimmed);
   }
 
@@ -195,6 +90,9 @@ export function CommandConsole({
       void submitText(input);
     }
   }
+
+  // Show live voice capture directly inside the input box when actively speaking
+  const displayedValue = voiceState.isAwakeCapturing ? liveTranscript : input;
 
   return (
     <section
@@ -226,7 +124,7 @@ export function CommandConsole({
               >
                 <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-slate-500">
                   <span className={isUser ? 'text-slate-300' : 'text-cyan-400'}>
-                    {isUser ? 'OPERATOR' : msg.source === 'cron-briefing' ? 'JARVIS · CRON BRIEFING' : 'JARVIS'}
+                    {isUser ? 'K' : msg.source === 'cron-briefing' ? 'ZEN · CRON BRIEFING' : 'ZEN'}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>{formatTime(msg.timestamp)}</span>
@@ -258,9 +156,9 @@ export function CommandConsole({
 
           {isSending && (
             <div className="flex flex-col items-start gap-2">
-              <div className="font-mono text-[11px] text-cyan-400">JARVIS · PROCESSING</div>
+              <div className="font-mono text-[11px] text-cyan-400">ZEN · PROCESSING</div>
               <div className="rounded-xl border border-slate-800 bg-[#0E1525] px-4 py-3 font-mono text-xs text-slate-400">
-                Evaluating tool registry and composing response…
+                Thinking…
               </div>
             </div>
           )}
@@ -269,7 +167,7 @@ export function CommandConsole({
           {messages.length <= 1 && !isSending && (
             <div className="mt-2 rounded-xl border border-slate-800/80 bg-[#0C1220] p-4">
               <p className="mb-3 text-xs font-medium text-slate-400">
-                Test the stubbed function-calling loop with a command:
+                Quick commands or say "Zen" hands-free:
               </p>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {STARTER_PROMPTS.map((item) => (
@@ -295,68 +193,86 @@ export function CommandConsole({
         </div>
       </div>
 
-      {/* Command Input Dock */}
+      {/* Unified Command & Voice Input Dock */}
       <div className="shrink-0 border-t border-slate-800/80 bg-[#0B111E] px-4 py-3 sm:px-6">
         <div className="mx-auto max-w-3xl">
-          {voiceNotice && (
-            <div className="mb-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200">
-              {voiceNotice}
-            </div>
-          )}
-
-          {isListening && (
-            <div className="mb-2 flex items-center justify-between rounded-md border border-cyan-500/35 bg-cyan-500/10 px-3 py-1.5 font-mono text-xs text-cyan-200">
-              <span>Listening via browser Web Speech API… speak your command</span>
+          {/* Unified Voice Status & Controls */}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={toggleVoiceInput}
-                className="text-cyan-300 underline hover:text-white"
+                onClick={onToggleWakeMode}
+                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors ${
+                  voiceState.isAwakeCapturing
+                    ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 animate-pulse'
+                    : voiceState.isWakeArmed
+                      ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 bg-[#090D16] text-slate-400 hover:text-slate-200'
+                }`}
               >
-                Stop
+                <Radio className="h-3.5 w-3.5 text-cyan-400" />
+                <span>
+                  {voiceState.isAwakeCapturing
+                    ? 'Capturing (auto-sends after 1.8s pause)...'
+                    : voiceState.isWakeArmed
+                      ? 'Wake Armed: Say "Zen"'
+                      : 'Wake "Zen": OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleMute}
+                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 transition-colors ${
+                  isVoiceMuted
+                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                    : 'border-slate-800 bg-[#090D16] text-slate-300 hover:text-white'
+                }`}
+              >
+                {isVoiceMuted ? (
+                  <VolumeX className="h-3.5 w-3.5" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+                )}
+                <span>{isVoiceMuted ? 'Voice Muted' : voiceState.isSpeaking ? 'ZEN Speaking…' : 'Voice On'}</span>
               </button>
             </div>
-          )}
+
+            <span className="font-mono text-[11px] text-slate-500">Hotkey: Alt + Z</span>
+          </div>
 
           <form onSubmit={handleFormSubmit} className="flex items-end gap-2">
             <button
               type="button"
-              onClick={toggleVoiceInput}
-              title={
-                speechSupported
-                  ? isListening
-                    ? 'Stop voice input'
-                    : 'Start voice input (Web Speech API)'
-                  : 'Voice input unavailable in this browser'
-              }
-              aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
+              onClick={onTriggerListen}
+              title="Speak now (Alt + Z)"
+              aria-label="Speak now"
               className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
-                isListening
-                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
-                  : speechSupported
-                    ? 'border-slate-700/90 bg-[#090D16] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-300'
-                    : 'border-slate-800 bg-[#090D16] text-slate-600 hover:text-slate-400'
+                voiceState.isAwakeCapturing
+                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200 animate-pulse'
+                  : 'border-slate-700/90 bg-[#090D16] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-300'
               }`}
             >
-              {isListening ? (
-                <MicOff className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <Mic className="h-4 w-4" aria-hidden="true" />
-              )}
+              <Mic className="h-4 w-4" aria-hidden="true" />
             </button>
 
             <textarea
               rows={1}
-              value={input}
+              value={displayedValue}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder='Issue command (e.g. "Create a high priority task..." or "Remember that...")'
+              placeholder={
+                voiceState.isAwakeCapturing
+                  ? 'Listening… pause 1.8s when finished'
+                  : 'Say "Zen…" or type a command (Alt+Z to speak)'
+              }
               aria-label="Command input"
               className="min-h-11 max-h-32 flex-1 resize-none rounded-lg border border-slate-700/90 bg-[#090D16] px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400/50"
             />
 
             <button
               type="submit"
-              disabled={!input.trim() || isSending}
+              disabled={!displayedValue.trim() || isSending}
               aria-label="Send command"
               className="flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-cyan-400 px-4 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
             >
