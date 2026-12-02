@@ -9,19 +9,24 @@ export interface VoiceCallbacks {
   }) => void;
 }
 
-// Covers common Web Speech API phonetic interpretations of "Zen"
 const WAKE_REGEX =
   /\b(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:zen|then|jen|sen|zan|zed|ten)\b[,.\s!?]*(.*)/i;
+
+const SLEEP_COMMAND_REGEX =
+  /^(?:zen[,.\s]*)?(?:sleep|go to sleep|turn off wake(?: mode)?|stop listening|mic off|disarm wake)[.!?]*$/i;
 
 export class ZenVoiceEngine {
   private recognition: any = null;
   private isWakeArmed = false;
   private isAwakeCapturing = false;
   private isSpeaking = false;
-  private buffer = '';
-  private lastWakeIndex = -1;
+
+  private committedBuffer = '';
+  private wakeSlotIndex = -1;
+  private wakeSlotCommitted = false;
+
   private silenceTimer: number | null = null;
-  private readonly silenceDelayMs = 2400; // Wait 2.4s after pause before auto-sending
+  private readonly silenceDelayMs = 2400;
   private callbacks: VoiceCallbacks;
   private preferredVoice: SpeechSynthesisVoice | null = null;
 
@@ -63,74 +68,117 @@ export class ZenVoiceEngine {
     rec.lang = 'en-IN';
 
     rec.onstart = () => {
-      this.lastWakeIndex = -1;
+      this.wakeSlotIndex = -1;
+      this.wakeSlotCommitted = false;
       this.emitState();
     };
 
     rec.onresult = (event: any) => {
-      if (this.isSpeaking) return;
+      if (this.isSpeaking || !this.isWakeArmed) return;
 
-      // 1. Passive Wake Mode: scan every alternative from new results for "Zen"
+      // 1. Passive Wake Scan: look for "Zen" in new result slots
       if (!this.isAwakeCapturing) {
-        for (let i = Math.max(event.resultIndex, this.lastWakeIndex + 1); i < event.results.length; i++) {
+        for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
           for (let alt = 0; alt < result.length; alt++) {
             const candidate = String(result[alt]?.transcript || '').trim();
-            const wakeMatch = candidate.match(WAKE_REGEX);
-            if (wakeMatch) {
-              this.lastWakeIndex = i;
+            const match = candidate.match(WAKE_REGEX);
+            if (match) {
               this.isAwakeCapturing = true;
+              this.wakeSlotIndex = i;
+              this.wakeSlotCommitted = Boolean(result.isFinal);
+              this.committedBuffer = result.isFinal ? (match[1] || '').trim() : '';
+
+              const liveAfterWake = (match[1] || '').trim();
               this.playActivationChime();
-
-              // Capture anything spoken right after "Zen" in the same breath
-              const afterWake = (wakeMatch[1] || '').trim();
-              this.buffer = result.isFinal && afterWake ? afterWake + ' ' : '';
-              const liveText = result.isFinal ? this.buffer.trim() : afterWake;
-
-              this.callbacks.onTranscriptUpdate(liveText);
+              this.callbacks.onTranscriptUpdate(liveAfterWake);
               this.emitState();
               this.resetSilenceTimer();
-              return;
+              break;
             }
           }
+          if (this.isAwakeCapturing) break;
         }
-        return;
+        if (!this.isAwakeCapturing) return;
       }
 
-      // 2. Active Capturing Mode: accumulate words cleanly and reset 2.4s silence timer
-      let interim = '';
-      let finalChunk = '';
+      // 2. Active Capture Mode: keep reading the wake slot as it grows + any subsequent slots
+      let wakeTailText = '';
+      let laterFinalText = '';
+      let laterInterimText = '';
 
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        // Ignore the result slot that originally triggered the wake word if already consumed
-        if (i === this.lastWakeIndex) continue;
+      for (let i = 0; i < event.results.length; i++) {
+        const result = event.results[i];
+        const primaryTranscript = String(result[0]?.transcript || '').trim();
 
-        const transcript = String(event.results[i][0]?.transcript || '');
-        if (event.results[i].isFinal) {
-          finalChunk += transcript + ' ';
+        // Handle the ongoing slot where "Zen" was spoken so words right after "Zen" are never dropped
+        if (i === this.wakeSlotIndex) {
+          if (this.wakeSlotCommitted) continue;
+
+          let matchedTail = '';
+          for (let alt = 0; alt < result.length; alt++) {
+            const altText = String(result[alt]?.transcript || '').trim();
+            const m = altText.match(WAKE_REGEX);
+            if (m) {
+              matchedTail = (m[1] || '').trim();
+              break;
+            }
+          }
+          // Fallback if browser rewrote the wake word slightly mid-utterance
+          if (!matchedTail && primaryTranscript) {
+            matchedTail = primaryTranscript.replace(
+              /^(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:zen|then|jen|sen|zan|zed|ten)\b[,.\s!?]*/i,
+              ''
+            ).trim();
+          }
+
+          if (result.isFinal) {
+            this.committedBuffer = matchedTail;
+            this.wakeSlotCommitted = true;
+          } else {
+            wakeTailText = matchedTail;
+          }
+          continue;
+        }
+
+        // Ignore slots from before the wake word was triggered
+        if (this.wakeSlotIndex !== -1 && i < this.wakeSlotIndex) continue;
+
+        // Slots after the wake slot
+        if (result.isFinal) {
+          if (i >= event.resultIndex) {
+            laterFinalText += (laterFinalText ? ' ' : '') + primaryTranscript;
+          }
         } else {
-          interim += transcript;
+          laterInterimText += (laterInterimText ? ' ' : '') + primaryTranscript;
         }
       }
 
-      if (finalChunk) {
-        this.buffer += finalChunk;
+      if (laterFinalText) {
+        this.committedBuffer = [this.committedBuffer, laterFinalText].filter(Boolean).join(' ').trim();
       }
 
-      const liveDisplay = (this.buffer + interim).trim();
-      this.callbacks.onTranscriptUpdate(liveDisplay);
+      const fullLiveDisplay = [this.committedBuffer, wakeTailText, laterInterimText]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      this.callbacks.onTranscriptUpdate(fullLiveDisplay);
       this.resetSilenceTimer();
     };
 
     rec.onend = () => {
-      this.lastWakeIndex = -1;
-      // Keep microphone armed continuously unless muted/disabled or ZEN is speaking
-      if ((this.isWakeArmed || this.isAwakeCapturing) && !this.isSpeaking) {
+      this.wakeSlotIndex = -1;
+      this.wakeSlotCommitted = false;
+
+      // Only restart if Wake Mode is still armed by the user and ZEN is not currently speaking
+      if (this.isWakeArmed && !this.isSpeaking) {
         window.setTimeout(() => {
+          if (!this.isWakeArmed || this.isSpeaking) return;
           try {
             rec.start();
           } catch {
-            // Ignore race condition if already started
+            // Ignore race condition if already running
           }
         }, 100);
       } else {
@@ -149,11 +197,22 @@ export class ZenVoiceEngine {
   private resetSilenceTimer() {
     if (this.silenceTimer) window.clearTimeout(this.silenceTimer);
     this.silenceTimer = window.setTimeout(() => {
-      const command = this.buffer.trim();
-      this.buffer = '';
+      const command = this.committedBuffer.trim();
+      this.committedBuffer = '';
+      this.wakeSlotIndex = -1;
+      this.wakeSlotCommitted = false;
       this.isAwakeCapturing = false;
       this.callbacks.onTranscriptUpdate('');
       this.emitState();
+
+      if (!command) return;
+
+      // Hard kill-switch voice command: completely turns off wake mode & releases mic
+      if (SLEEP_COMMAND_REGEX.test(command)) {
+        this.armWakeMode(false);
+        this.speak('Wake mode off, K.', false, false);
+        return;
+      }
 
       if (command.length > 1) {
         this.callbacks.onFinalCommand(command);
@@ -165,11 +224,13 @@ export class ZenVoiceEngine {
     this.isWakeArmed = enable;
     if (!enable) {
       this.isAwakeCapturing = false;
-      this.buffer = '';
-      this.lastWakeIndex = -1;
+      this.committedBuffer = '';
+      this.wakeSlotIndex = -1;
+      this.wakeSlotCommitted = false;
       if (this.silenceTimer) window.clearTimeout(this.silenceTimer);
       try {
-        this.recognition?.stop();
+        // abort() immediately disconnects the audio stream and turns off browser mic access
+        this.recognition?.abort();
       } catch {}
     } else {
       try {
@@ -179,12 +240,14 @@ export class ZenVoiceEngine {
     this.emitState();
   }
 
-  // Triggered by Alt+Z hotkey or Mic button — starts capturing immediately without wake word
+  // Triggered by Alt+Z hotkey or Mic button — starts capturing immediately
   public triggerImmediateListen() {
     this.stopSpeaking();
     this.isWakeArmed = true;
     this.isAwakeCapturing = true;
-    this.buffer = '';
+    this.committedBuffer = '';
+    this.wakeSlotIndex = -1;
+    this.wakeSlotCommitted = false;
     this.playActivationChime();
     try {
       this.recognition?.start();
@@ -193,13 +256,20 @@ export class ZenVoiceEngine {
     this.resetSilenceTimer();
   }
 
-  // Instant zero-network-latency speech synthesis
-  public speak(text: string, muted = false) {
-    if (muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  // Instant zero-latency speech; auto-opens follow-up listening window when finished
+  public speak(text: string, muted = false, reopenFollowUp = true) {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     this.stopSpeaking();
 
     const clean = text.replace(/[*#_`~]/g, '').trim();
-    if (!clean) return;
+
+    // If muted, still open the interactive follow-up window if Wake Mode is armed
+    if (muted || !clean) {
+      if (reopenFollowUp && this.isWakeArmed) {
+        this.enterFollowUpWindow();
+      }
+      return;
+    }
 
     const utterance = new SpeechSynthesisUtterance(clean);
     if (this.preferredVoice) utterance.voice = this.preferredVoice;
@@ -209,22 +279,40 @@ export class ZenVoiceEngine {
     utterance.onstart = () => {
       this.isSpeaking = true;
       try {
-        this.recognition?.stop();
+        this.recognition?.abort();
       } catch {}
       this.emitState();
     };
 
     utterance.onend = utterance.onerror = () => {
       this.isSpeaking = false;
-      this.emitState();
-      if (this.isWakeArmed) {
-        try {
-          this.recognition?.start();
-        } catch {}
+      if (reopenFollowUp && this.isWakeArmed) {
+        this.enterFollowUpWindow();
+      } else {
+        this.emitState();
+        if (this.isWakeArmed) {
+          try {
+            this.recognition?.start();
+          } catch {}
+        }
       }
     };
 
     window.speechSynthesis.speak(utterance);
+  }
+
+  // Re-opens active listening automatically after ZEN responds so you can reply naturally
+  private enterFollowUpWindow() {
+    if (!this.isWakeArmed) return;
+    this.isAwakeCapturing = true;
+    this.committedBuffer = '';
+    this.wakeSlotIndex = -1;
+    this.wakeSlotCommitted = false;
+    try {
+      this.recognition?.start();
+    } catch {}
+    this.emitState();
+    this.resetSilenceTimer();
   }
 
   public stopSpeaking() {
