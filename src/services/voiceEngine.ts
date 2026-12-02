@@ -9,7 +9,6 @@ export interface VoiceCallbacks {
   }) => void;
 }
 
-// Web Speech API often hears "Zen" as "then", "jen", "sen", or "zan"
 const WAKE_REGEX = /\b(?:hey\s+|ok\s+|okay\s+)?(?:zen|then|jen|sen|zan)\b[,.\s]*(.*)/i;
 
 export class ZenVoiceEngine {
@@ -22,6 +21,9 @@ export class ZenVoiceEngine {
   private readonly silenceDelayMs = 1800; // Wait 1.8s after pause before sending
   private callbacks: VoiceCallbacks;
   private preferredVoice: SpeechSynthesisVoice | null = null;
+  private currentAudio: HTMLAudioElement | null = null;
+  private currentAudioUrl: string | null = null;
+  private ttsAbortController: AbortController | null = null;
 
   constructor(callbacks: VoiceCallbacks) {
     this.callbacks = callbacks;
@@ -67,7 +69,6 @@ export class ZenVoiceEngine {
         }
       }
 
-      // Passive Wake Mode: inspect only the latest utterance so old noise never clogs the buffer
       if (!this.isAwakeCapturing) {
         const recentSpeech = (finalChunk + interim).trim();
         if (!recentSpeech) return;
@@ -85,7 +86,6 @@ export class ZenVoiceEngine {
         return;
       }
 
-      // Active Capturing Mode: accumulate words and reset the 1.8s silence timer
       if (finalChunk) {
         this.buffer += finalChunk;
       }
@@ -100,7 +100,7 @@ export class ZenVoiceEngine {
           try {
             rec.start();
           } catch {
-            // Ignore race condition if already started
+            // Ignore already-started race condition
           }
         }, 120);
       } else {
@@ -161,40 +161,108 @@ export class ZenVoiceEngine {
     this.resetSilenceTimer();
   }
 
-  public speak(text: string, muted = false) {
-    if (muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  private onSpeechStart() {
+    this.isSpeaking = true;
+    try {
+      this.recognition?.stop();
+    } catch {}
+    this.emitState();
+  }
+
+  private onSpeechEnd() {
+    this.isSpeaking = false;
+    this.emitState();
+    if (this.isWakeArmed) {
+      try {
+        this.recognition?.start();
+      } catch {}
+    }
+  }
+
+  public async speak(text: string, muted = false) {
+    if (muted || typeof window === 'undefined') return;
     this.stopSpeaking();
 
     const clean = text.replace(/[*#_`~]/g, '').trim();
     if (!clean) return;
 
-    const utterance = new SpeechSynthesisUtterance(clean);
-    if (this.preferredVoice) utterance.voice = this.preferredVoice;
-    utterance.rate = 1.04;
-    utterance.pitch = 0.94;
+    this.onSpeechStart();
 
-    utterance.onstart = () => {
-      this.isSpeaking = true;
-      try {
-        this.recognition?.stop();
-      } catch {}
-      this.emitState();
-    };
+    // 1. Primary: Free neural Edge TTS stream via /api/tts (no API key required)
+    try {
+      const controller = new AbortController();
+      this.ttsAbortController = controller;
+      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+
+      const res = await fetch(
+        `/api/tts?text=${encodeURIComponent(clean.slice(0, 600))}&voice=en-GB-RyanNeural`,
+        { signal: controller.signal }
+      );
+      window.clearTimeout(timeoutId);
+
+      if (!res.ok) throw new Error(`TTS endpoint status ${res.status}`);
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      this.currentAudioUrl = url;
+
+      const audio = new Audio(url);
+      this.currentAudio = audio;
+
+      audio.onended = () => {
+        this.cleanupAudio();
+        this.onSpeechEnd();
+      };
+      audio.onerror = () => {
+        this.cleanupAudio();
+        this.speakWithBrowserFallback(clean);
+      };
+
+      await audio.play();
+      return;
+    } catch (err: any) {
+      if (err?.name === 'AbortError' && !this.isSpeaking) return;
+      this.cleanupAudio();
+      this.speakWithBrowserFallback(clean);
+    }
+  }
+
+  private speakWithBrowserFallback(cleanText: string) {
+    if (!('speechSynthesis' in window)) {
+      this.onSpeechEnd();
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    if (this.preferredVoice) utterance.voice = this.preferredVoice;
+    utterance.rate = 1.02;
+    utterance.pitch = 0.92;
 
     utterance.onend = utterance.onerror = () => {
-      this.isSpeaking = false;
-      this.emitState();
-      if (this.isWakeArmed) {
-        try {
-          this.recognition?.start();
-        } catch {}
-      }
+      this.onSpeechEnd();
     };
 
     window.speechSynthesis.speak(utterance);
   }
 
+  private cleanupAudio() {
+    if (this.currentAudio) {
+      this.currentAudio.pause();
+      this.currentAudio.src = '';
+      this.currentAudio = null;
+    }
+    if (this.currentAudioUrl) {
+      URL.revokeObjectURL(this.currentAudioUrl);
+      this.currentAudioUrl = null;
+    }
+  }
+
   public stopSpeaking() {
+    if (this.ttsAbortController) {
+      this.ttsAbortController.abort();
+      this.ttsAbortController = null;
+    }
+    this.cleanupAudio();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
