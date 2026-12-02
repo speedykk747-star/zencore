@@ -6,7 +6,6 @@ const apiKey = process.env.AI_API_KEY?.trim();
 const isLiveBrain = Boolean(apiKey && !apiKey.startsWith('stub'));
 const ai = isLiveBrain ? new GoogleGenAI({ apiKey }) : null;
 
-// Fast low-latency model first; 3.8-flash as fallback
 const MODEL_CHAIN = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
 
 const GEMINI_TOOLS = [
@@ -18,6 +17,19 @@ const GEMINI_TOOLS = [
     })),
   },
 ];
+
+// Lightweight 60s cache so casual greetings don't trigger redundant Supabase reads
+let memoryCache = { expiresAt: 0, items: [] };
+
+async function getCachedMemories(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && memoryCache.expiresAt > now && memoryCache.items.length > 0) {
+    return memoryCache.items;
+  }
+  const items = await storageService.getMemories().catch(() => []);
+  memoryCache = { expiresAt: now + 60_000, items };
+  return items;
+}
 
 async function generateWithFallback(params) {
   let lastError;
@@ -51,21 +63,32 @@ export async function processMessage(message, history = []) {
     throw new Error('AI_API_KEY is missing or still set to a stub value.');
   }
 
-  const recentMemories = await storageService.getMemories().catch(() => []);
-  const memoryContext =
-    recentMemories.length > 0
-      ? recentMemories
-          .slice(0, 12)
-          .map((m) => `- [${m.category}] ${m.fact}`)
-          .join('\n')
-      : 'None.';
+  const allMemories = await getCachedMemories();
+  const systemMemories = allMemories
+    .filter((m) => m.category === 'system')
+    .map((m) => m.fact)
+    .join('\n');
+  const userMemories = allMemories
+    .filter((m) => m.category !== 'system')
+    .slice(0, 12)
+    .map((m) => `- [${m.category}] ${m.fact}`)
+    .join('\n');
 
   const systemInstruction = [
-    'You are JARVIS, a crisp, fast personal AI assistant. Keep spoken replies brief (1-2 short sentences, no markdown bullets or asterisks so text-to-speech reads cleanly).',
-    `Time: ${new Date().toISOString()}`,
-    `Memories:\n${memoryContext}`,
-    'Rules: Call save_memory for facts/preferences, create_task for tasks/reminders, get_briefing for summaries.',
-  ].join('\n');
+    systemMemories ||
+      'You are JARVIS—calm, sharp, dryly witty, and concise. Keep replies to 1-3 short plain-text sentences without markdown symbols.',
+    `Current IST time: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}`,
+    userMemories ? `Known User Context:\n${userMemories}` : '',
+    '',
+    'Behavior Rules:',
+    '- For greetings ("good morning", "hey"), casual conversation, or general Q&A, reply naturally in character WITHOUT calling any tools or touching the database.',
+    '- ONLY call save_memory when the user explicitly asks you to remember/save a personal fact or preference.',
+    '- ONLY call create_task when the user explicitly asks to add a task, reminder, or to-do.',
+    '- ONLY call get_briefing when the user asks for their briefing, schedule, or pending tasks.',
+    '- Never use asterisks, bullet lists, or markdown formatting so text-to-speech reads smoothly.',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const contents = safeHistory.map((turn) => ({
     role: turn.role === 'assistant' ? 'model' : 'user',
@@ -76,6 +99,7 @@ export async function processMessage(message, history = []) {
   const tool_logs = [];
   let finalReply = '';
   let usedModel = MODEL_CHAIN[0];
+  let mutatedDatabase = false;
 
   for (let step = 0; step < 3; step++) {
     const { response, activeModel } = await generateWithFallback({
@@ -83,13 +107,14 @@ export async function processMessage(message, history = []) {
       config: {
         systemInstruction,
         tools: GEMINI_TOOLS,
+        temperature: 0.5,
       },
     });
     usedModel = activeModel;
 
     const calls = response.functionCalls;
     if (!calls || calls.length === 0) {
-      finalReply = response.text?.trim() || 'Done.';
+      finalReply = response.text?.trim() || 'At your service.';
       break;
     }
 
@@ -100,6 +125,9 @@ export async function processMessage(message, history = []) {
     for (const call of calls) {
       const logEntry = await executeTool(call.name, call.args || {});
       tool_logs.push(logEntry);
+      if (call.name === 'save_memory' || call.name === 'create_task') {
+        mutatedDatabase = true;
+      }
       responseParts.push({
         functionResponse: {
           name: call.name,
@@ -111,25 +139,15 @@ export async function processMessage(message, history = []) {
       });
     }
 
-    // Fast-path: if only save_memory or create_task ran, skip the 2nd Gemini round-trip!
-    const allSimpleWrites = calls.every(
-      (c) => c.name === 'save_memory' || c.name === 'create_task'
-    );
-    if (allSimpleWrites && tool_logs.every((l) => l.status === 'ok')) {
-      const actions = tool_logs.map((l) =>
-        l.tool === 'save_memory'
-          ? `Noted: ${l.result?.memory?.fact || 'saved to memory'}.`
-          : `Added task: ${l.result?.task?.title || 'task created'}.`
-      );
-      finalReply = actions.join(' ');
-      break;
+    if (mutatedDatabase) {
+      await getCachedMemories(true);
     }
 
     contents.push({ role: 'user', parts: responseParts });
   }
 
-  // Always return fresh state so tasks & memories never go out of sync in the HUD
-  const state = await storageService.getState().catch(() => null);
+  // Only fetch full state when a tool ran, saving DB round-trips during casual chat
+  const state = tool_logs.length > 0 ? await storageService.getState().catch(() => null) : null;
 
   return {
     reply: finalReply || 'Done.',
