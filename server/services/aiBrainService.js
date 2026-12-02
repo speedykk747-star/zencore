@@ -6,7 +6,14 @@ const apiKey = process.env.AI_API_KEY?.trim();
 const isLiveBrain = Boolean(apiKey && !apiKey.startsWith('stub'));
 const ai = isLiveBrain ? new GoogleGenAI({ apiKey }) : null;
 
-const MODEL_CHAIN = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+const MODEL_CHAIN = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-2.5-flash-lite',
+];
+
+const DEFAULT_CORE_PERSONA =
+  'PERSONA: You are JARVIS—calm, sharp, dryly witty, fiercely loyal, and concise. Address the user naturally, keep replies crisp (1-3 short plain-text sentences without markdown bullets or asterisks so voice synthesis reads cleanly), and act like a sharp co-pilot rather than a robotic form-filler.';
 
 const GEMINI_TOOLS = [
   {
@@ -18,7 +25,7 @@ const GEMINI_TOOLS = [
   },
 ];
 
-// Lightweight 60s cache so casual greetings don't trigger redundant Supabase reads
+// 60s in-memory cache so casual greetings don't trigger redundant Supabase reads
 let memoryCache = { expiresAt: 0, items: [] };
 
 async function getCachedMemories(forceRefresh = false) {
@@ -31,17 +38,27 @@ async function getCachedMemories(forceRefresh = false) {
   return items;
 }
 
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function generateWithFallback(params) {
   let lastError;
   for (const model of MODEL_CHAIN) {
     try {
-      const response = await ai.models.generateContent({ ...params, model });
+      const response = await withTimeout(
+        ai.models.generateContent({ ...params, model }),
+        8000,
+        model
+      );
       return { response, activeModel: model };
     } catch (err) {
       lastError = err;
-      const msg = String(err?.message || err);
-      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
-      if (!isTransient) throw err;
+      console.error(`[JARVIS] Model ${model} failed:`, err?.message || err);
     }
   }
   throw lastError;
@@ -75,8 +92,7 @@ export async function processMessage(message, history = []) {
     .join('\n');
 
   const systemInstruction = [
-    systemMemories ||
-      'You are JARVIS—calm, sharp, dryly witty, and concise. Keep replies to 1-3 short plain-text sentences without markdown symbols.',
+    systemMemories || DEFAULT_CORE_PERSONA,
     `Current IST time: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}`,
     userMemories ? `Known User Context:\n${userMemories}` : '',
     '',
@@ -90,11 +106,23 @@ export async function processMessage(message, history = []) {
     .filter(Boolean)
     .join('\n');
 
-  const contents = safeHistory.map((turn) => ({
-    role: turn.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: turn.content }],
-  }));
-  contents.push({ role: 'user', parts: [{ text: cleanMessage }] });
+  // Gemini requires multiturn contents to start with 'user' and strictly alternate
+  const normalizedHistory = [];
+  for (const turn of safeHistory) {
+    if (!turn?.content) continue;
+    const role = turn.role === 'assistant' ? 'model' : 'user';
+    if (normalizedHistory.length === 0 && role !== 'user') continue;
+    if (normalizedHistory.at(-1)?.role === role) continue;
+    normalizedHistory.push({ role, parts: [{ text: String(turn.content) }] });
+  }
+  if (normalizedHistory.at(-1)?.role === 'user') {
+    normalizedHistory.pop();
+  }
+
+  const contents = [
+    ...normalizedHistory,
+    { role: 'user', parts: [{ text: cleanMessage }] },
+  ];
 
   const tool_logs = [];
   let finalReply = '';
@@ -143,6 +171,20 @@ export async function processMessage(message, history = []) {
       await getCachedMemories(true);
     }
 
+    // Fast-path: skip the 2nd Gemini round-trip for simple memory/task writes
+    const allSimpleWrites = calls.every(
+      (c) => c.name === 'save_memory' || c.name === 'create_task'
+    );
+    if (allSimpleWrites && tool_logs.every((l) => l.status === 'ok')) {
+      const actions = tool_logs.map((l) =>
+        l.tool === 'save_memory'
+          ? `Noted: ${l.result?.memory?.fact || 'saved to memory'}.`
+          : `Added task: ${l.result?.task?.title || 'task created'}.`
+      );
+      finalReply = actions.join(' ');
+      break;
+    }
+
     contents.push({ role: 'user', parts: responseParts });
   }
 
@@ -156,7 +198,7 @@ export async function processMessage(message, history = []) {
     timestamp: new Date().toISOString(),
     meta: {
       brain: usedModel,
-      historyCount: safeHistory.length,
+      historyCount: normalizedHistory.length,
     },
   };
 }
