@@ -8,7 +8,19 @@ import { TOOL_SCHEMAS, executeTool } from './services/toolRegistry.js';
 import * as authService from './services/authService.js';
 import { EdgeTTS } from 'edge-tts-universal';
 
-app.get('/api/tts', async (req, res) => {
+
+
+/**
+ * JARVIS Core — Portable Express Backend
+ *
+ * Exports the Express `app` cleanly for Vercel serverless adaptation or direct
+ * standalone Node.js execution (`node server/index.js`).
+ */
+
+export function createApiApp() {
+  const app = express();
+
+  app.get('/api/tts', async (req, res) => {
   const text = String(req.query.text || '').trim().slice(0, 600);
   const voice = String(req.query.voice || 'en-GB-RyanNeural').trim();
   if (!text) return res.status(400).end();
@@ -24,16 +36,6 @@ app.get('/api/tts', async (req, res) => {
     res.status(502).json({ error: 'TTS unavailable' });
   }
 });
-
-/**
- * JARVIS Core — Portable Express Backend
- *
- * Exports the Express `app` cleanly for Vercel serverless adaptation or direct
- * standalone Node.js execution (`node server/index.js`).
- */
-
-export function createApiApp() {
-  const app = express();
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
