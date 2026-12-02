@@ -9,6 +9,9 @@ export interface VoiceCallbacks {
   }) => void;
 }
 
+// Web Speech API often hears "Zen" as "then", "jen", "sen", or "zan"
+const WAKE_REGEX = /\b(?:hey\s+|ok\s+|okay\s+)?(?:zen|then|jen|sen|zan)\b[,.\s]*(.*)/i;
+
 export class ZenVoiceEngine {
   private recognition: any = null;
   private isWakeArmed = false;
@@ -16,7 +19,7 @@ export class ZenVoiceEngine {
   private isSpeaking = false;
   private buffer = '';
   private silenceTimer: number | null = null;
-  private readonly silenceDelayMs = 1800; // Wait 1.8s after you stop speaking before sending
+  private readonly silenceDelayMs = 1800; // Wait 1.8s after pause before sending
   private callbacks: VoiceCallbacks;
   private preferredVoice: SpeechSynthesisVoice | null = null;
 
@@ -48,7 +51,7 @@ export class ZenVoiceEngine {
     const rec = new SpeechRec();
     rec.continuous = true;
     rec.interimResults = true;
-    rec.lang = 'en-IN'; // Tuned for Indian English accent accuracy
+    rec.lang = 'en-IN';
 
     rec.onresult = (event: any) => {
       if (this.isSpeaking) return;
@@ -64,12 +67,12 @@ export class ZenVoiceEngine {
         }
       }
 
-      const combined = (this.buffer + finalChunk + interim).trim();
-      if (!combined) return;
-
-      // Check for wake word ("zen" or "hey zen") if in passive wake mode
+      // Passive Wake Mode: inspect only the latest utterance so old noise never clogs the buffer
       if (!this.isAwakeCapturing) {
-        const wakeMatch = combined.match(/\b(?:hey\s+)?zen\b[,.\s]*(.*)/i);
+        const recentSpeech = (finalChunk + interim).trim();
+        if (!recentSpeech) return;
+
+        const wakeMatch = recentSpeech.match(WAKE_REGEX);
         if (wakeMatch) {
           this.isAwakeCapturing = true;
           this.playActivationChime();
@@ -82,7 +85,7 @@ export class ZenVoiceEngine {
         return;
       }
 
-      // Already actively capturing a command
+      // Active Capturing Mode: accumulate words and reset the 1.8s silence timer
       if (finalChunk) {
         this.buffer += finalChunk;
       }
@@ -92,13 +95,12 @@ export class ZenVoiceEngine {
     };
 
     rec.onend = () => {
-      // Auto-restart loop so browser never silently kills the microphone
       if ((this.isWakeArmed || this.isAwakeCapturing) && !this.isSpeaking) {
         window.setTimeout(() => {
           try {
             rec.start();
           } catch {
-            // Ignore already-started race condition
+            // Ignore race condition if already started
           }
         }, 120);
       } else {
@@ -146,7 +148,6 @@ export class ZenVoiceEngine {
     this.emitState();
   }
 
-  // Triggered by Alt+Z hotkey or Mic button—starts capturing immediately without wake word
   public triggerImmediateListen() {
     this.stopSpeaking();
     this.isWakeArmed = true;
