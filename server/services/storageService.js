@@ -1,35 +1,165 @@
+import crypto from 'node:crypto';
+import { createClient } from '@supabase/supabase-js';
+
+const VALID_PRIORITIES = new Set(['high', 'medium', 'low']);
+const VALID_CATEGORIES = new Set(['preferences', 'work', 'personal', 'system', 'general']);
+
+const dbUrl = process.env.DB_URL?.trim();
+const dbKey = process.env.DB_SERVICE_KEY?.trim();
+const isSupabaseEnabled = Boolean(
+  dbUrl && dbKey && dbUrl.startsWith('http') && !dbKey.startsWith('stub')
+);
+
+const supabase = isSupabaseEnabled
+  ? createClient(dbUrl, dbKey, { auth: { persistSession: false } })
+  : null;
+
 const CORE_PERSONA_MEMORY = {
   id: 'sys_persona_core',
   category: 'system',
-  fact: 'PERSONA: You are JARVIS—calm, sharp, dryly witty, fiercely loyal, and concise. Address the user naturally, keep replies crisp (1-3 short sentences without markdown symbols so voice synthesis sounds natural), and act like a sharp co-pilot rather than a robotic form-filler.',
+  fact: 'PERSONA: You are JARVIS—calm, sharp, dryly witty, fiercely loyal, and concise. Address the user naturally, keep replies crisp (1-3 short plain-text sentences without markdown bullets or asterisks so voice synthesis reads cleanly), and act like a sharp co-pilot rather than a robotic form-filler.',
   created_at: '2026-01-01T00:00:00.000Z',
   locked: true,
 };
 
-export async function getMemories() {
+const memoryStore = {
+  tasks: [],
+  memories: [CORE_PERSONA_MEMORY],
+  claimedPasscodeHash: null,
+};
+
+export function getStorageMode() {
+  return supabase ? 'supabase' : 'in-memory';
+}
+
+export async function getTasks() {
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('tasks')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (error) {
+        console.error('Supabase getTasks error:', error);
+        return [];
+      }
+      return data ?? [];
+    } catch (err) {
+      console.error('Unexpected getTasks crash:', err);
+      return [];
+    }
+  }
+  return [...memoryStore.tasks];
+}
+
+export async function addTask({ title, priority = 'medium', due_date = null }) {
+  const cleanTitle = String(title ?? '').trim().slice(0, 240);
+  if (!cleanTitle) throw new Error('Task title is required.');
+
+  const normalizedPriority = String(priority ?? 'medium').toLowerCase().trim();
+  const safePriority = VALID_PRIORITIES.has(normalizedPriority) ? normalizedPriority : 'medium';
+  const cleanDueDate = due_date ? String(due_date).trim().slice(0, 40) : null;
+
+  const record = {
+    id: `tsk_${crypto.randomBytes(4).toString('hex')}`,
+    title: cleanTitle,
+    priority: safePriority,
+    due_date: cleanDueDate,
+    status: 'pending',
+    created_at: new Date().toISOString(),
+  };
+
   if (supabase) {
     const { data, error } = await supabase
-      .from('memories')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (error) throw new Error(`Supabase getMemories failed: ${error.message}`);
-    const rows = data ?? [];
-    const hasCore = rows.some((m) => m.id === CORE_PERSONA_MEMORY.id);
-    if (!hasCore) {
-      // Seed once into Supabase so it persists permanently in Postgres
-      await supabase.from('memories').upsert({
-        id: CORE_PERSONA_MEMORY.id,
-        category: CORE_PERSONA_MEMORY.category,
-        fact: CORE_PERSONA_MEMORY.fact,
-        created_at: CORE_PERSONA_MEMORY.created_at,
-      });
-      return [CORE_PERSONA_MEMORY, ...rows];
+      .from('tasks')
+      .insert(record)
+      .select()
+      .single();
+    if (error) throw new Error(`Supabase addTask failed: ${error.message}`);
+    return data;
+  }
+
+  memoryStore.tasks.unshift(record);
+  return record;
+}
+
+export async function updateTaskStatus(taskId, status) {
+  const cleanId = String(taskId ?? '').trim();
+  const safeStatus = status === 'completed' ? 'completed' : 'pending';
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from('tasks')
+      .update({ status: safeStatus })
+      .eq('id', cleanId)
+      .select()
+      .single();
+    if (error) {
+      if (error.code === 'PGRST116') return null;
+      throw new Error(`Supabase updateTaskStatus failed: ${error.message}`);
     }
-    return rows.map((m) =>
-      m.id === CORE_PERSONA_MEMORY.id || m.category === 'system'
-        ? { ...m, locked: true }
-        : m
-    );
+    return data;
+  }
+
+  const target = memoryStore.tasks.find((t) => t.id === cleanId);
+  if (!target) return null;
+  target.status = safeStatus;
+  return { ...target };
+}
+
+export async function deleteTask(taskId) {
+  const cleanId = String(taskId ?? '').trim();
+
+  if (supabase) {
+    const { error, count } = await supabase
+      .from('tasks')
+      .delete({ count: 'exact' })
+      .eq('id', cleanId);
+    if (error) throw new Error(`Supabase deleteTask failed: ${error.message}`);
+    return (count ?? 0) > 0;
+  }
+
+  const index = memoryStore.tasks.findIndex((t) => t.id === cleanId);
+  if (index === -1) return false;
+  memoryStore.tasks.splice(index, 1);
+  return true;
+}
+
+export async function getMemories() {
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('memories')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        console.error('Supabase getMemories error:', error);
+        return [CORE_PERSONA_MEMORY];
+      }
+
+      const rows = data ?? [];
+      const hasCore = rows.some((m) => m.id === CORE_PERSONA_MEMORY.id);
+
+      if (!hasCore) {
+        const { error: upsertErr } = await supabase.from('memories').upsert({
+          id: CORE_PERSONA_MEMORY.id,
+          category: CORE_PERSONA_MEMORY.category,
+          fact: CORE_PERSONA_MEMORY.fact,
+        });
+        if (upsertErr) console.error('Core persona seed warning:', upsertErr);
+        return [CORE_PERSONA_MEMORY, ...rows];
+      }
+
+      return rows.map((m) =>
+        m.id === CORE_PERSONA_MEMORY.id || m.category === 'system'
+          ? { ...m, locked: true }
+          : m
+      );
+    } catch (err) {
+      console.error('Unexpected getMemories crash:', err);
+      return [CORE_PERSONA_MEMORY];
+    }
   }
 
   const hasCore = memoryStore.memories.some((m) => m.id === CORE_PERSONA_MEMORY.id);
@@ -37,9 +167,37 @@ export async function getMemories() {
   return [...memoryStore.memories];
 }
 
+export async function addMemory({ category = 'general', fact }) {
+  const cleanFact = String(fact ?? '').trim().slice(0, 500);
+  if (!cleanFact) throw new Error('Memory fact is required.');
+
+  const normalizedCategory = String(category ?? 'general').toLowerCase().trim();
+  const safeCategory = VALID_CATEGORIES.has(normalizedCategory) ? normalizedCategory : 'general';
+
+  const record = {
+    id: `mem_${crypto.randomBytes(4).toString('hex')}`,
+    category: safeCategory,
+    fact: cleanFact,
+    created_at: new Date().toISOString(),
+  };
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from('memories')
+      .insert(record)
+      .select()
+      .single();
+    if (error) throw new Error(`Supabase addMemory failed: ${error.message}`);
+    return data;
+  }
+
+  memoryStore.memories.unshift(record);
+  return record;
+}
+
 export async function deleteMemory(memoryId) {
   const cleanId = String(memoryId ?? '').trim();
-  // Protect locked system personality memories from deletion
+
   if (cleanId === CORE_PERSONA_MEMORY.id || cleanId.startsWith('sys_')) {
     throw new Error('Core system personality memory is locked and cannot be erased.');
   }
@@ -59,5 +217,38 @@ export async function deleteMemory(memoryId) {
   );
   if (index === -1) return false;
   memoryStore.memories.splice(index, 1);
+  return true;
+}
+
+export async function getState() {
+  const [tasks, memories] = await Promise.all([getTasks(), getMemories()]);
+  const pendingTasks = tasks.filter((t) => t.status !== 'completed');
+  const highPriorityPending = pendingTasks.filter((t) => t.priority === 'high');
+
+  return {
+    tasks,
+    memories,
+    stats: {
+      totalTasks: tasks.length,
+      pendingTasks: pendingTasks.length,
+      completedTasks: tasks.length - pendingTasks.length,
+      highPriorityPending: highPriorityPending.length,
+      totalMemories: memories.length,
+    },
+    meta: {
+      storage: getStorageMode(),
+      dbConfigured: isSupabaseEnabled,
+      syncedAt: new Date().toISOString(),
+    },
+  };
+}
+
+export function getClaimedPasscodeHash() {
+  return memoryStore.claimedPasscodeHash;
+}
+
+export function setClaimedPasscodeHash(hashRecord) {
+  if (memoryStore.claimedPasscodeHash) return false;
+  memoryStore.claimedPasscodeHash = hashRecord;
   return true;
 }
