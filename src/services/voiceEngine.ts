@@ -9,7 +9,9 @@ export interface VoiceCallbacks {
   }) => void;
 }
 
-const WAKE_REGEX = /\b(?:hey\s+|ok\s+|okay\s+)?(?:zen|then|jen|sen|zan)\b[,.\s]*(.*)/i;
+// Covers common Web Speech API phonetic interpretations of "Zen"
+const WAKE_REGEX =
+  /\b(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:zen|then|jen|sen|zan|zed|ten)\b[,.\s!?]*(.*)/i;
 
 export class ZenVoiceEngine {
   private recognition: any = null;
@@ -17,13 +19,11 @@ export class ZenVoiceEngine {
   private isAwakeCapturing = false;
   private isSpeaking = false;
   private buffer = '';
+  private lastWakeIndex = -1;
   private silenceTimer: number | null = null;
-  private readonly silenceDelayMs = 1800; // Wait 1.8s after pause before sending
+  private readonly silenceDelayMs = 2400; // Wait 2.4s after pause before auto-sending
   private callbacks: VoiceCallbacks;
   private preferredVoice: SpeechSynthesisVoice | null = null;
-  private currentAudio: HTMLAudioElement | null = null;
-  private currentAudioUrl: string | null = null;
-  private ttsAbortController: AbortController | null = null;
 
   constructor(callbacks: VoiceCallbacks) {
     this.callbacks = callbacks;
@@ -33,35 +33,79 @@ export class ZenVoiceEngine {
 
   private initVoiceSelection() {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+
     const pickVoice = () => {
       const voices = window.speechSynthesis.getVoices();
       this.preferredVoice =
-        voices.find((v) => /Ryan.*Natural|Guy.*Natural|Google UK English Male/i.test(v.name)) ||
-        voices.find((v) => /en-GB|en-IN|en-US/i.test(v.lang) && /Male|Daniel|Rishi|Ravi/i.test(v.name)) ||
+        voices.find((v) => /Ryan.*Natural|Guy.*Natural|Prabhat.*Natural/i.test(v.name)) ||
+        voices.find((v) => /Google UK English Male/i.test(v.name)) ||
+        voices.find(
+          (v) => /en-GB|en-IN|en-US/i.test(v.lang) && /Male|Daniel|Rishi|Ravi/i.test(v.name)
+        ) ||
         voices.find((v) => v.lang.startsWith('en')) ||
         null;
     };
+
     pickVoice();
     window.speechSynthesis.onvoiceschanged = pickVoice;
   }
 
   private initSpeechRecognition() {
     if (typeof window === 'undefined') return;
-    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const SpeechRec =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRec) return;
 
     const rec = new SpeechRec();
     rec.continuous = true;
     rec.interimResults = true;
+    rec.maxAlternatives = 3;
     rec.lang = 'en-IN';
+
+    rec.onstart = () => {
+      this.lastWakeIndex = -1;
+      this.emitState();
+    };
 
     rec.onresult = (event: any) => {
       if (this.isSpeaking) return;
 
+      // 1. Passive Wake Mode: scan every alternative from new results for "Zen"
+      if (!this.isAwakeCapturing) {
+        for (let i = Math.max(event.resultIndex, this.lastWakeIndex + 1); i < event.results.length; i++) {
+          const result = event.results[i];
+          for (let alt = 0; alt < result.length; alt++) {
+            const candidate = String(result[alt]?.transcript || '').trim();
+            const wakeMatch = candidate.match(WAKE_REGEX);
+            if (wakeMatch) {
+              this.lastWakeIndex = i;
+              this.isAwakeCapturing = true;
+              this.playActivationChime();
+
+              // Capture anything spoken right after "Zen" in the same breath
+              const afterWake = (wakeMatch[1] || '').trim();
+              this.buffer = result.isFinal && afterWake ? afterWake + ' ' : '';
+              const liveText = result.isFinal ? this.buffer.trim() : afterWake;
+
+              this.callbacks.onTranscriptUpdate(liveText);
+              this.emitState();
+              this.resetSilenceTimer();
+              return;
+            }
+          }
+        }
+        return;
+      }
+
+      // 2. Active Capturing Mode: accumulate words cleanly and reset 2.4s silence timer
       let interim = '';
       let finalChunk = '';
+
       for (let i = event.resultIndex; i < event.results.length; i++) {
-        const transcript = event.results[i][0].transcript;
+        // Ignore the result slot that originally triggered the wake word if already consumed
+        if (i === this.lastWakeIndex) continue;
+
+        const transcript = String(event.results[i][0]?.transcript || '');
         if (event.results[i].isFinal) {
           finalChunk += transcript + ' ';
         } else {
@@ -69,40 +113,26 @@ export class ZenVoiceEngine {
         }
       }
 
-      if (!this.isAwakeCapturing) {
-        const recentSpeech = (finalChunk + interim).trim();
-        if (!recentSpeech) return;
-
-        const wakeMatch = recentSpeech.match(WAKE_REGEX);
-        if (wakeMatch) {
-          this.isAwakeCapturing = true;
-          this.playActivationChime();
-          const afterWake = (wakeMatch[1] || '').trim();
-          this.buffer = afterWake ? afterWake + ' ' : '';
-          this.callbacks.onTranscriptUpdate(this.buffer.trim());
-          this.emitState();
-          this.resetSilenceTimer();
-        }
-        return;
-      }
-
       if (finalChunk) {
         this.buffer += finalChunk;
       }
+
       const liveDisplay = (this.buffer + interim).trim();
       this.callbacks.onTranscriptUpdate(liveDisplay);
       this.resetSilenceTimer();
     };
 
     rec.onend = () => {
+      this.lastWakeIndex = -1;
+      // Keep microphone armed continuously unless muted/disabled or ZEN is speaking
       if ((this.isWakeArmed || this.isAwakeCapturing) && !this.isSpeaking) {
         window.setTimeout(() => {
           try {
             rec.start();
           } catch {
-            // Ignore already-started race condition
+            // Ignore race condition if already started
           }
-        }, 120);
+        }, 100);
       } else {
         this.emitState();
       }
@@ -136,6 +166,7 @@ export class ZenVoiceEngine {
     if (!enable) {
       this.isAwakeCapturing = false;
       this.buffer = '';
+      this.lastWakeIndex = -1;
       if (this.silenceTimer) window.clearTimeout(this.silenceTimer);
       try {
         this.recognition?.stop();
@@ -148,6 +179,7 @@ export class ZenVoiceEngine {
     this.emitState();
   }
 
+  // Triggered by Alt+Z hotkey or Mic button — starts capturing immediately without wake word
   public triggerImmediateListen() {
     this.stopSpeaking();
     this.isWakeArmed = true;
@@ -161,108 +193,41 @@ export class ZenVoiceEngine {
     this.resetSilenceTimer();
   }
 
-  private onSpeechStart() {
-    this.isSpeaking = true;
-    try {
-      this.recognition?.stop();
-    } catch {}
-    this.emitState();
-  }
-
-  private onSpeechEnd() {
-    this.isSpeaking = false;
-    this.emitState();
-    if (this.isWakeArmed) {
-      try {
-        this.recognition?.start();
-      } catch {}
-    }
-  }
-
-  public async speak(text: string, muted = false) {
-    if (muted || typeof window === 'undefined') return;
+  // Instant zero-network-latency speech synthesis
+  public speak(text: string, muted = false) {
+    if (muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     this.stopSpeaking();
 
     const clean = text.replace(/[*#_`~]/g, '').trim();
     if (!clean) return;
 
-    this.onSpeechStart();
-
-    // 1. Primary: Free neural Edge TTS stream via /api/tts (no API key required)
-    try {
-      const controller = new AbortController();
-      this.ttsAbortController = controller;
-      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
-
-      const res = await fetch(
-        `/api/tts?text=${encodeURIComponent(clean.slice(0, 600))}&voice=en-GB-RyanNeural`,
-        { signal: controller.signal }
-      );
-      window.clearTimeout(timeoutId);
-
-      if (!res.ok) throw new Error(`TTS endpoint status ${res.status}`);
-
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      this.currentAudioUrl = url;
-
-      const audio = new Audio(url);
-      this.currentAudio = audio;
-
-      audio.onended = () => {
-        this.cleanupAudio();
-        this.onSpeechEnd();
-      };
-      audio.onerror = () => {
-        this.cleanupAudio();
-        this.speakWithBrowserFallback(clean);
-      };
-
-      await audio.play();
-      return;
-    } catch (err: any) {
-      if (err?.name === 'AbortError' && !this.isSpeaking) return;
-      this.cleanupAudio();
-      this.speakWithBrowserFallback(clean);
-    }
-  }
-
-  private speakWithBrowserFallback(cleanText: string) {
-    if (!('speechSynthesis' in window)) {
-      this.onSpeechEnd();
-      return;
-    }
-
-    const utterance = new SpeechSynthesisUtterance(cleanText);
+    const utterance = new SpeechSynthesisUtterance(clean);
     if (this.preferredVoice) utterance.voice = this.preferredVoice;
-    utterance.rate = 1.02;
+    utterance.rate = 1.03;
     utterance.pitch = 0.92;
 
+    utterance.onstart = () => {
+      this.isSpeaking = true;
+      try {
+        this.recognition?.stop();
+      } catch {}
+      this.emitState();
+    };
+
     utterance.onend = utterance.onerror = () => {
-      this.onSpeechEnd();
+      this.isSpeaking = false;
+      this.emitState();
+      if (this.isWakeArmed) {
+        try {
+          this.recognition?.start();
+        } catch {}
+      }
     };
 
     window.speechSynthesis.speak(utterance);
   }
 
-  private cleanupAudio() {
-    if (this.currentAudio) {
-      this.currentAudio.pause();
-      this.currentAudio.src = '';
-      this.currentAudio = null;
-    }
-    if (this.currentAudioUrl) {
-      URL.revokeObjectURL(this.currentAudioUrl);
-      this.currentAudioUrl = null;
-    }
-  }
-
   public stopSpeaking() {
-    if (this.ttsAbortController) {
-      this.ttsAbortController.abort();
-      this.ttsAbortController = null;
-    }
-    this.cleanupAudio();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
