@@ -212,51 +212,68 @@ function decodeHtmlEntities(str) {
 
 async function fetchWebSearch(queryInput) {
   const query = String(queryInput || '').trim();
-  if (!query) throw new Error('Search query is required.');
+  const isGeneralNews = !query || /^(top|latest|today'?s?|breaking)?\s*(news|headlines|updates)$/i.test(query);
 
-  try {
-    const res = await fetch('https://html.duckduckgo.com/html/', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      },
-      body: new URLSearchParams({ q: query }).toString(),
-      signal: AbortSignal.timeout(6000),
-    });
+  const endpoint = isGeneralNews
+    ? 'https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en'
+    : `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
 
-    if (res.ok) {
-      const html = await res.text();
-      const results = [];
-      const blockRegex =
-        /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
+  const parseRssItems = (xml) => {
+    const items = [];
+    const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+    let match;
 
-      let match;
-      while ((match = blockRegex.exec(html)) !== null && results.length < 5) {
-        const rawHref = match[1];
-        const title = decodeHtmlEntities(match[2]);
-        const snippet = decodeHtmlEntities(match[3]);
-        // Unwrap DuckDuckGo redirect URL if present
-        let url = rawHref;
-        const uddgMatch = rawHref.match(/[?&]uddg=([^&]+)/);
-        if (uddgMatch) url = decodeURIComponent(uddgMatch[1]);
-        if (title && snippet) {
-          results.push({ title, snippet, url });
-        }
-      }
+    while ((match = itemRegex.exec(xml)) !== null && items.length < 6) {
+      const block = match[1];
+      const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+      const pubDateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+      const sourceMatch = block.match(/<source[^>]*>([\s\S]*?)<\/source>/i);
+      const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
 
-      if (results.length > 0) {
-        return { source: 'duckduckgo-html', query, results };
+      const title = titleMatch ? decodeHtmlEntities(titleMatch[1]) : '';
+      if (title) {
+        items.push({
+          headline: title,
+          published_at: pubDateMatch ? pubDateMatch[1].trim() : 'Recent',
+          publisher: sourceMatch ? decodeHtmlEntities(sourceMatch[1]) : 'Google News',
+          url: linkMatch ? linkMatch[1].trim() : '',
+        });
       }
     }
-  } catch (err) {
-    console.warn('[ZEN] DuckDuckGo HTML fallback triggered:', err?.message || err);
-  }
+    return items;
+  };
 
-  // Automatic fallback to Wikipedia if DuckDuckGo throttles datacenter IP
-  const wikiFallback = await fetchWikipedia(query);
-  return { source: 'wikipedia-fallback', query, wikiFallback };
+  try {
+    const res = await fetch(endpoint, {
+      headers: { 'User-Agent': 'ZEN-Assistant/1.0' },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`Google News RSS returned ${res.status}`);
+    }
+
+    const xml = await res.text();
+    const headlines = parseRssItems(xml);
+
+    if (headlines.length > 0) {
+      return {
+        source: 'google-news-rss',
+        query: query || 'Top Headlines (India)',
+        current_time_ist: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+        headlines,
+      };
+    }
+
+    return {
+      source: 'google-news-rss',
+      query,
+      headlines: [],
+      message: `No recent news headlines found for "${query}".`,
+    };
+  } catch (err) {
+    throw new Error(`Live news lookup failed: ${err instanceof Error ? err.message : 'Network error'}`);
+  }
 }
 
 export async function generateBriefingData() {
