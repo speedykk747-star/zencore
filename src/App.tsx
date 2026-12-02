@@ -16,7 +16,7 @@ import {
   toggleTaskStatusApi,
   triggerCronBriefing,
 } from './services/apiClient';
-import { ZenVoiceEngine } from './services/voiceEngine';
+import { ZenVoiceEngine } from './services/voiceEngine.ts';
 import type {
   AuthStatusResponse,
   ChatMessage,
