@@ -6,6 +6,24 @@ import * as storageService from './services/storageService.js';
 import * as aiBrainService from './services/aiBrainService.js';
 import { TOOL_SCHEMAS, executeTool } from './services/toolRegistry.js';
 import * as authService from './services/authService.js';
+import { EdgeTTS } from 'edge-tts-universal';
+
+app.get('/api/tts', async (req, res) => {
+  const text = String(req.query.text || '').trim().slice(0, 600);
+  const voice = String(req.query.voice || 'en-GB-RyanNeural').trim();
+  if (!text) return res.status(400).end();
+
+  try {
+    const tts = new EdgeTTS(text, voice, { rate: '+4%', pitch: '-2Hz' });
+    const { audio } = await tts.synthesize();
+    const buffer = Buffer.from(await audio.arrayBuffer());
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(buffer);
+  } catch (err) {
+    res.status(502).json({ error: 'TTS unavailable' });
+  }
+});
 
 /**
  * JARVIS Core — Portable Express Backend
