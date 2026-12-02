@@ -10,7 +10,7 @@ export interface VoiceCallbacks {
 }
 
 const WAKE_REGEX =
-  /\b(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:zen|then|jen|sen|zan|zed|ten)\b[,.\s!?]*(.*)/i;
+  /\b(?:(?:dei|day|they|hey|bay|die|the|ok|okay|yo|hi)\s+)?(?:zen|then|jen|sen|zan|zed|ten|send|sin|jain|shan)\b[,.\s!?]*(.*)|\b(?:daisy|days\s+in|they\s+send)\b[,.\s!?]*(.*)/i;
 
 const SLEEP_COMMAND_REGEX =
   /^(?:zen[,.\s]*)?(?:sleep|go to sleep|turn off wake(?: mode)?|stop listening|mic off|disarm wake)[.!?]*$/i;
@@ -231,11 +231,11 @@ export class ZenVoiceEngine {
       try {
         // abort() immediately disconnects the audio stream and turns off browser mic access
         this.recognition?.abort();
-      } catch {}
+      } catch { }
     } else {
       try {
         this.recognition?.start();
-      } catch {}
+      } catch { }
     }
     this.emitState();
   }
@@ -251,7 +251,7 @@ export class ZenVoiceEngine {
     this.playActivationChime();
     try {
       this.recognition?.start();
-    } catch {}
+    } catch { }
     this.emitState();
     this.resetSilenceTimer();
   }
@@ -280,7 +280,7 @@ export class ZenVoiceEngine {
       this.isSpeaking = true;
       try {
         this.recognition?.abort();
-      } catch {}
+      } catch { }
       this.emitState();
     };
 
@@ -293,7 +293,7 @@ export class ZenVoiceEngine {
         if (this.isWakeArmed) {
           try {
             this.recognition?.start();
-          } catch {}
+          } catch { }
         }
       }
     };
@@ -310,7 +310,7 @@ export class ZenVoiceEngine {
     this.wakeSlotCommitted = false;
     try {
       this.recognition?.start();
-    } catch {}
+    } catch { }
     this.emitState();
     this.resetSilenceTimer();
   }
@@ -336,7 +336,7 @@ export class ZenVoiceEngine {
       gain.connect(ctx.destination);
       osc.start();
       osc.stop(ctx.currentTime + 0.12);
-    } catch {}
+    } catch { }
   }
 
   private emitState() {
