@@ -6,6 +6,8 @@ const apiKey = process.env.AI_API_KEY?.trim();
 const isLiveBrain = Boolean(apiKey && !apiKey.startsWith('stub'));
 const ai = isLiveBrain ? new GoogleGenAI({ apiKey }) : null;
 
+const MODEL_CHAIN = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+
 const GEMINI_TOOLS = [
   {
     functionDeclarations: TOOL_SCHEMAS.map((tool) => ({
@@ -15,6 +17,25 @@ const GEMINI_TOOLS = [
     })),
   },
 ];
+
+async function generateWithFallback(params) {
+  let lastError;
+  for (const model of MODEL_CHAIN) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({ ...params, model });
+        return { response, activeModel: model };
+      } catch (err) {
+        lastError = err;
+        const msg = String(err?.message || err);
+        const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
+        if (!isTransient) throw err;
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError;
+}
 
 export function getBrainStatus() {
   return {
@@ -63,10 +84,10 @@ export async function processMessage(message, history = []) {
 
   const tool_logs = [];
   let finalReply = '';
+  let usedModel = MODEL_CHAIN[0];
 
   for (let step = 0; step < 4; step++) {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
+    const { response, activeModel } = await generateWithFallback({
       contents,
       config: {
         systemInstruction,
@@ -74,6 +95,7 @@ export async function processMessage(message, history = []) {
         temperature: 0.3,
       },
     });
+    usedModel = activeModel;
 
     const calls = response.functionCalls;
 
@@ -114,7 +136,7 @@ export async function processMessage(message, history = []) {
     tool_logs,
     timestamp: new Date().toISOString(),
     meta: {
-      brain: 'gemini-3.8-flash',
+      brain: usedModel,
       historyCount: safeHistory.length,
     },
   };
