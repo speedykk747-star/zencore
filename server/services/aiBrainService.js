@@ -105,6 +105,8 @@ export async function processMessage(message, history = []) {
     '- ONLY call create_task when the user explicitly asks to add a task, reminder, or to-do.',
     '- ONLY call get_briefing when the user asks for their briefing, schedule, or pending tasks.',
     '- Never use asterisks, bullet lists, or markdown formatting so text-to-speech reads smoothly.',
+    '- Use web_search (NOT search_wikipedia) whenever asked about current news, today\'s updates, recent events, or anything happening right now.',
+    '- Use search_wikipedia ONLY for static historical facts, biographies, science concepts, or definitions.',
   ]
     .filter(Boolean)
     .join('\n');
