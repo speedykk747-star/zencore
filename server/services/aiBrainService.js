@@ -90,7 +90,7 @@ function buildSystemInstruction(state) {
 }
 
 function classifyQueryIntent(userMessage) {
-  const msg = userMessage.toLowerCase();
+  const msg = String(userMessage || '').toLowerCase();
   if (/\b(use groq|test groq|via groq|with groq)\b/.test(msg)) return 'force-groq';
   if (/\b(use gemini|test gemini|via gemini|with gemini)\b/.test(msg)) return 'force-gemini';
 
@@ -132,9 +132,9 @@ async function runGeminiTurn({ apiKey, model, systemInstruction, history, userMe
   const ai = new GoogleGenAI({ apiKey });
 
   const contents = [
-    ...history.map((h) => ({
+    ...(Array.isArray(history) ? history : []).map((h) => ({
       role: h.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: h.content }],
+      parts: [{ text: String(h.content || '') }],
     })),
     { role: 'user', parts: [{ text: userMessage }] },
   ];
@@ -194,9 +194,9 @@ async function runGeminiTurn({ apiKey, model, systemInstruction, history, userMe
 async function runGroqTurn({ apiKey, model, systemInstruction, history, userMessage, toolLogs }) {
   const messages = [
     { role: 'system', content: systemInstruction },
-    ...history.map((h) => ({
+    ...(Array.isArray(history) ? history : []).map((h) => ({
       role: h.role === 'assistant' ? 'assistant' : 'user',
-      content: h.content,
+      content: String(h.content || ''),
     })),
     { role: 'user', content: userMessage },
   ];
@@ -271,15 +271,17 @@ async function runGroqTurn({ apiKey, model, systemInstruction, history, userMess
   throw new Error('Groq exceeded maximum tool-call steps');
 }
 
-export async function processAgentTurn({ message, history = [], state }) {
+export async function processAgentTurn({ message, history = [], state = {} }) {
+  const cleanMessage = String(message || '').trim();
   const pools = getKeyPools();
-  const intent = classifyQueryIntent(message);
+  const intent = classifyQueryIntent(cleanMessage);
   const candidates = buildCandidateQueue(intent, pools);
   const systemInstruction = buildSystemInstruction(state);
 
   if (candidates.length === 0) {
     return {
       reply: 'No AI API keys are configured in Vercel. Add AI_API_KEY, GEMINI_KEYS, or GROQ_KEYS.',
+      toolLogs: [],
       tool_logs: [],
       brain: 'UNCONFIGURED',
     };
@@ -299,7 +301,7 @@ export async function processAgentTurn({ message, history = [], state }) {
             model: candidate.model,
             systemInstruction,
             history,
-            userMessage: message,
+            userMessage: cleanMessage,
             toolLogs: turnToolLogs,
           })
           : await runGeminiTurn({
@@ -307,7 +309,7 @@ export async function processAgentTurn({ message, history = [], state }) {
             model: candidate.model,
             systemInstruction,
             history,
-            userMessage: message,
+            userMessage: cleanMessage,
             toolLogs: turnToolLogs,
           });
 
@@ -330,9 +332,12 @@ export async function processAgentTurn({ message, history = [], state }) {
         timestamp: new Date().toISOString(),
       };
 
+      const allLogs = [routerTelemetryLog, ...turnToolLogs];
+
       return {
         reply,
-        tool_logs: [routerTelemetryLog, ...turnToolLogs],
+        toolLogs: allLogs,
+        tool_logs: allLogs,
         brain: brainTag,
       };
     } catch (err) {
@@ -347,7 +352,22 @@ export async function processAgentTurn({ message, history = [], state }) {
 
   return {
     reply: `All ${candidates.length} configured AI keys failed or hit rate limits. Details: ${failures.join(' | ')}`,
+    toolLogs: [],
     tool_logs: [],
     brain: 'EXHAUSTED',
   };
 }
+
+export async function processMessage(arg1, history = [], state = {}) {
+  const payload =
+    arg1 && typeof arg1 === 'object' && 'message' in arg1
+      ? arg1
+      : { message: String(arg1 || ''), history, state };
+
+  return processAgentTurn(payload);
+}
+
+export default {
+  processAgentTurn,
+  processMessage,
+};
