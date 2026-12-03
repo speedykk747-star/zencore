@@ -6,14 +6,93 @@ export interface VoiceCallbacks {
     isWakeArmed: boolean;
     isAwakeCapturing: boolean;
     isSpeaking: boolean;
+    clapLevel?: number;
+    clapCount?: number;
   }) => void;
 }
 
-const WAKE_REGEX =
-  /\b(?:(?:dei|day|they|hey|bay|die|the|ok|okay|yo|hi)\s+)?(?:zen|then|jen|sen|zan|zed|ten|send|sin|jain|shan)\b[,.\s!?]*(.*)|\b(?:daisy|days\s+in|they\s+send)\b[,.\s!?]*(.*)/i;
-
 const SLEEP_COMMAND_REGEX =
-  /^(?:zen[,.\s]*)?(?:sleep|go to sleep|turn off wake(?: mode)?|stop listening|mic off|disarm wake)[.!?]*$/i;
+  /^(?:(?:zen|then|jen|sen|send|jain)[,.\s]*)?(?:sleep|go to sleep|turn off wake(?: mode)?|stop listening|mic off|disarm wake)[.!?]*$/i;
+
+// Dedicated AudioWorklet DSP code executed on the audio rendering thread (128 samples per block @ 48kHz)
+const CLAP_WORKLET_CODE = `
+class DoubleClapProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.rollingRms = 0.008;
+    this.state = 'IDLE'; // 'IDLE' | 'FIRST_DECAY' | 'WAITING_SECOND'
+    this.firstClapMs = 0;
+    this.lastMeterMs = 0;
+    this.sampleCounter = 0;
+  }
+
+  process(inputs) {
+    const channel = inputs[0] && inputs[0][0];
+    if (!channel || channel.length === 0) return true;
+
+    this.sampleCounter += channel.length;
+    const nowMs = (this.sampleCounter / sampleRate) * 1000;
+
+    let peak = 0;
+    let sumSq = 0;
+    for (let i = 0; i < channel.length; i++) {
+      const s = channel[i];
+      const abs = s < 0 ? -s : s;
+      if (abs > peak) peak = abs;
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / channel.length);
+    const crest = rms > 0.0005 ? peak / rms : 0;
+
+    // Update slow background noise baseline only when no spike is occurring
+    const fluxRatio = this.rollingRms > 0.0008 ? rms / this.rollingRms : 0;
+    if (fluxRatio < 2.2) {
+      this.rollingRms = this.rollingRms * 0.985 + Math.max(rms, 0.002) * 0.015;
+    }
+
+    // Sharp percussive transient: sudden energy jump > 4.2x background + crisp crest factor > 2.5
+    const isTransient = peak > 0.09 && fluxRatio > 4.2 && crest > 2.5;
+    const isDecayed = fluxRatio < 2.0 || peak < 0.05;
+
+    if (this.state === 'IDLE') {
+      if (isTransient) {
+        this.state = 'FIRST_DECAY';
+        this.firstClapMs = nowMs;
+        this.port.postMessage({ type: 'clap_progress', count: 1 });
+      }
+    } else if (this.state === 'FIRST_DECAY') {
+      const elapsed = nowMs - this.firstClapMs;
+      if (elapsed > 720) {
+        this.state = 'IDLE';
+        this.port.postMessage({ type: 'clap_progress', count: 0 });
+      } else if (isDecayed && elapsed >= 55) {
+        this.state = 'WAITING_SECOND';
+      }
+    } else if (this.state === 'WAITING_SECOND') {
+      const gap = nowMs - this.firstClapMs;
+      if (gap > 720) {
+        this.state = 'IDLE';
+        this.port.postMessage({ type: 'clap_progress', count: 0 });
+      } else if (isTransient && gap >= 140) {
+        this.state = 'IDLE';
+        this.firstClapMs = 0;
+        this.port.postMessage({ type: 'double_clap' });
+      }
+    }
+
+    // Throttle visual meter telemetry to ~20fps so main thread stays effortless
+    if (nowMs - this.lastMeterMs >= 50) {
+      this.lastMeterMs = nowMs;
+      const normalizedLevel = Math.min(1, peak * 2.5);
+      this.port.postMessage({ type: 'meter', level: normalizedLevel });
+    }
+
+    return true;
+  }
+}
+
+registerProcessor('double-clap-processor', DoubleClapProcessor);
+`;
 
 export class ZenVoiceEngine {
   private recognition: any = null;
@@ -21,10 +100,16 @@ export class ZenVoiceEngine {
   private isAwakeCapturing = false;
   private isSpeaking = false;
 
-  private committedBuffer = '';
-  private wakeSlotIndex = -1;
-  private wakeSlotCommitted = false;
+  // AudioWorklet double-clap pipeline
+  private audioCtx: AudioContext | null = null;
+  private micStream: MediaStream | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private clapLevel = 0;
+  private clapCount = 0;
 
+  // Speech capture & debounce state
+  private committedBuffer = '';
+  private latestLiveText = '';
   private silenceTimer: number | null = null;
   private readonly silenceDelayMs = 2400;
   private callbacks: VoiceCallbacks;
@@ -34,6 +119,18 @@ export class ZenVoiceEngine {
     this.callbacks = callbacks;
     this.initVoiceSelection();
     this.initSpeechRecognition();
+    this.bindUserGestureAudioUnlock();
+  }
+
+  private bindUserGestureAudioUnlock() {
+    if (typeof window === 'undefined') return;
+    const unlock = () => {
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume().catch(() => { });
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
   }
 
   private initVoiceSelection() {
@@ -64,123 +161,49 @@ export class ZenVoiceEngine {
     const rec = new SpeechRec();
     rec.continuous = true;
     rec.interimResults = true;
-    rec.maxAlternatives = 3;
-    rec.lang = 'en-IN';
-
-    rec.onstart = () => {
-      this.wakeSlotIndex = -1;
-      this.wakeSlotCommitted = false;
-      this.emitState();
-    };
+    rec.lang = 'en-US';
 
     rec.onresult = (event: any) => {
-      if (this.isSpeaking || !this.isWakeArmed) return;
+      if (this.isSpeaking || !this.isAwakeCapturing) return;
 
-      // 1. Passive Wake Scan: look for "Zen" in new result slots
-      if (!this.isAwakeCapturing) {
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const result = event.results[i];
-          for (let alt = 0; alt < result.length; alt++) {
-            const candidate = String(result[alt]?.transcript || '').trim();
-            const match = candidate.match(WAKE_REGEX);
-            if (match) {
-              this.isAwakeCapturing = true;
-              this.wakeSlotIndex = i;
-              this.wakeSlotCommitted = Boolean(result.isFinal);
-              this.committedBuffer = result.isFinal ? (match[1] || '').trim() : '';
+      let finalChunk = '';
+      let interimChunk = '';
 
-              const liveAfterWake = (match[1] || '').trim();
-              this.playActivationChime();
-              this.callbacks.onTranscriptUpdate(liveAfterWake);
-              this.emitState();
-              this.resetSilenceTimer();
-              break;
-            }
-          }
-          if (this.isAwakeCapturing) break;
-        }
-        if (!this.isAwakeCapturing) return;
-      }
-
-      // 2. Active Capture Mode: keep reading the wake slot as it grows + any subsequent slots
-      let wakeTailText = '';
-      let laterFinalText = '';
-      let laterInterimText = '';
-
-      for (let i = 0; i < event.results.length; i++) {
-        const result = event.results[i];
-        const primaryTranscript = String(result[0]?.transcript || '').trim();
-
-        // Handle the ongoing slot where "Zen" was spoken so words right after "Zen" are never dropped
-        if (i === this.wakeSlotIndex) {
-          if (this.wakeSlotCommitted) continue;
-
-          let matchedTail = '';
-          for (let alt = 0; alt < result.length; alt++) {
-            const altText = String(result[alt]?.transcript || '').trim();
-            const m = altText.match(WAKE_REGEX);
-            if (m) {
-              matchedTail = (m[1] || '').trim();
-              break;
-            }
-          }
-          // Fallback if browser rewrote the wake word slightly mid-utterance
-          if (!matchedTail && primaryTranscript) {
-            matchedTail = primaryTranscript.replace(
-              /^(?:hey\s+|ok\s+|okay\s+|yo\s+)?(?:zen|then|jen|sen|zan|zed|ten)\b[,.\s!?]*/i,
-              ''
-            ).trim();
-          }
-
-          if (result.isFinal) {
-            this.committedBuffer = matchedTail;
-            this.wakeSlotCommitted = true;
-          } else {
-            wakeTailText = matchedTail;
-          }
-          continue;
-        }
-
-        // Ignore slots from before the wake word was triggered
-        if (this.wakeSlotIndex !== -1 && i < this.wakeSlotIndex) continue;
-
-        // Slots after the wake slot
-        if (result.isFinal) {
-          if (i >= event.resultIndex) {
-            laterFinalText += (laterFinalText ? ' ' : '') + primaryTranscript;
-          }
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = String(event.results[i][0]?.transcript || '');
+        if (event.results[i].isFinal) {
+          finalChunk += transcript + ' ';
         } else {
-          laterInterimText += (laterInterimText ? ' ' : '') + primaryTranscript;
+          interimChunk += transcript;
         }
       }
 
-      if (laterFinalText) {
-        this.committedBuffer = [this.committedBuffer, laterFinalText].filter(Boolean).join(' ').trim();
+      if (finalChunk) {
+        this.committedBuffer = [this.committedBuffer, finalChunk.trim()]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
       }
 
-      const fullLiveDisplay = [this.committedBuffer, wakeTailText, laterInterimText]
+      const fullLive = [this.committedBuffer, interimChunk.trim()]
         .filter(Boolean)
         .join(' ')
         .trim();
 
-      this.callbacks.onTranscriptUpdate(fullLiveDisplay);
+      this.latestLiveText = fullLive;
+      this.callbacks.onTranscriptUpdate(fullLive);
       this.resetSilenceTimer();
     };
 
     rec.onend = () => {
-      this.wakeSlotIndex = -1;
-      this.wakeSlotCommitted = false;
-
-      // Only restart if Wake Mode is still armed by the user and ZEN is not currently speaking
-      if (this.isWakeArmed && !this.isSpeaking) {
+      // Only keep SpeechRecognition alive while actively capturing a command—never during idle clap standby
+      if (this.isAwakeCapturing && !this.isSpeaking) {
         window.setTimeout(() => {
-          if (!this.isWakeArmed || this.isSpeaking) return;
+          if (!this.isAwakeCapturing || this.isSpeaking) return;
           try {
             rec.start();
-          } catch {
-            // Ignore race condition if already running
-          }
-        }, 100);
+          } catch { }
+        }, 80);
       } else {
         this.emitState();
       }
@@ -194,22 +217,138 @@ export class ZenVoiceEngine {
     this.recognition = rec;
   }
 
+  // Starts exclusive, off-main-thread AudioWorklet double-clap listener
+  private async startDoubleClapListener() {
+    if (this.micStream && this.audioCtx) {
+      if (this.audioCtx.state === 'suspended') {
+        await this.audioCtx.resume().catch(() => { });
+      }
+      return;
+    }
+
+    try {
+      // Ensure SpeechRecognition is completely off so Windows doesn't clamp mic into voice-call AGC mode
+      try {
+        this.recognition?.abort();
+      } catch { }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
+        },
+      });
+      this.micStream = stream;
+
+      const ctx = new AudioContext();
+      this.audioCtx = ctx;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+
+      const blob = new Blob([CLAP_WORKLET_CODE], { type: 'application/javascript' });
+      const workletUrl = URL.createObjectURL(blob);
+      await ctx.audioWorklet.addModule(workletUrl);
+      URL.revokeObjectURL(workletUrl);
+
+      const source = ctx.createMediaStreamSource(stream);
+
+      // Band-pass filter (1.0 kHz – 5.0 kHz) isolates crisp hand claps & blocks fan/traffic rumble
+      const bandPass = ctx.createBiquadFilter();
+      bandPass.type = 'bandpass';
+      bandPass.frequency.value = 2300;
+      bandPass.Q.value = 0.75;
+
+      const workletNode = new AudioWorkletNode(ctx, 'double-clap-processor');
+      this.workletNode = workletNode;
+
+      workletNode.port.onmessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (!this.isWakeArmed || this.isAwakeCapturing || this.isSpeaking) return;
+
+        if (msg.type === 'double_clap') {
+          this.clapCount = 2;
+          this.emitState();
+          this.wakeForCommand();
+        } else if (msg.type === 'clap_progress') {
+          this.clapCount = msg.count;
+          this.emitState();
+        } else if (msg.type === 'meter') {
+          this.clapLevel = msg.level;
+          this.emitState();
+        }
+      };
+
+      // Keep worklet graph active via silent zero-gain sink so Chromium never suspends audio rendering
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+
+      source.connect(bandPass);
+      bandPass.connect(workletNode);
+      workletNode.connect(silentGain);
+      silentGain.connect(ctx.destination);
+    } catch (err) {
+      console.warn('[ZEN Voice] Double-clap microphone initialization failed:', err);
+      this.isWakeArmed = false;
+      this.emitState();
+    }
+  }
+
+  private stopDoubleClapListener() {
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      this.workletNode.disconnect();
+      this.workletNode = null;
+    }
+    if (this.micStream) {
+      this.micStream.getTracks().forEach((track) => track.stop());
+      this.micStream = null;
+    }
+    if (this.audioCtx) {
+      this.audioCtx.close().catch(() => { });
+      this.audioCtx = null;
+    }
+    this.clapLevel = 0;
+    this.clapCount = 0;
+  }
+
+  private wakeForCommand() {
+    if (this.isAwakeCapturing) return;
+    this.isAwakeCapturing = true;
+    this.clapCount = 0;
+    this.committedBuffer = '';
+    this.latestLiveText = '';
+    this.playActivationChime();
+
+    try {
+      this.recognition?.start();
+    } catch { }
+
+    this.emitState();
+    this.resetSilenceTimer();
+  }
+
   private resetSilenceTimer() {
     if (this.silenceTimer) window.clearTimeout(this.silenceTimer);
     this.silenceTimer = window.setTimeout(() => {
-      const command = this.committedBuffer.trim();
+      const command = (this.committedBuffer || this.latestLiveText).trim();
       this.committedBuffer = '';
-      this.wakeSlotIndex = -1;
-      this.wakeSlotCommitted = false;
+      this.latestLiveText = '';
       this.isAwakeCapturing = false;
       this.callbacks.onTranscriptUpdate('');
+
+      // Immediately release SpeechRecognition back to exclusive double-clap standby
+      try {
+        this.recognition?.abort();
+      } catch { }
       this.emitState();
 
       if (!command) return;
 
-      // Hard kill-switch voice command: completely turns off wake mode & releases mic
       if (SLEEP_COMMAND_REGEX.test(command)) {
-        this.armWakeMode(false);
+        void this.armWakeMode(false);
         this.speak('Wake mode off, K.', false, false);
         return;
       }
@@ -220,53 +359,39 @@ export class ZenVoiceEngine {
     }, this.silenceDelayMs);
   }
 
-  public armWakeMode(enable: boolean) {
+  public async armWakeMode(enable: boolean) {
     this.isWakeArmed = enable;
     if (!enable) {
       this.isAwakeCapturing = false;
       this.committedBuffer = '';
-      this.wakeSlotIndex = -1;
-      this.wakeSlotCommitted = false;
+      this.latestLiveText = '';
       if (this.silenceTimer) window.clearTimeout(this.silenceTimer);
       try {
-        // abort() immediately disconnects the audio stream and turns off browser mic access
         this.recognition?.abort();
       } catch { }
+      this.stopDoubleClapListener();
     } else {
-      try {
-        this.recognition?.start();
-      } catch { }
+      await this.startDoubleClapListener();
     }
     this.emitState();
   }
 
-  // Triggered by Alt+Z hotkey or Mic button — starts capturing immediately
   public triggerImmediateListen() {
     this.stopSpeaking();
     this.isWakeArmed = true;
-    this.isAwakeCapturing = true;
-    this.committedBuffer = '';
-    this.wakeSlotIndex = -1;
-    this.wakeSlotCommitted = false;
-    this.playActivationChime();
-    try {
-      this.recognition?.start();
-    } catch { }
-    this.emitState();
-    this.resetSilenceTimer();
+    void this.startDoubleClapListener();
+    this.wakeForCommand();
   }
 
-  // Instant zero-latency speech; auto-opens follow-up listening window when finished
   public speak(text: string, muted = false, reopenFollowUp = true) {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     this.stopSpeaking();
 
     const clean = text.replace(/[*#_`~]/g, '').trim();
 
-    // If muted, still open the interactive follow-up window if Wake Mode is armed
     if (muted || !clean) {
       if (reopenFollowUp && this.isWakeArmed) {
-        this.enterFollowUpWindow();
+        this.wakeForCommand();
       }
       return;
     }
@@ -287,32 +412,13 @@ export class ZenVoiceEngine {
     utterance.onend = utterance.onerror = () => {
       this.isSpeaking = false;
       if (reopenFollowUp && this.isWakeArmed) {
-        this.enterFollowUpWindow();
+        this.wakeForCommand();
       } else {
         this.emitState();
-        if (this.isWakeArmed) {
-          try {
-            this.recognition?.start();
-          } catch { }
-        }
       }
     };
 
     window.speechSynthesis.speak(utterance);
-  }
-
-  // Re-opens active listening automatically after ZEN responds so you can reply naturally
-  private enterFollowUpWindow() {
-    if (!this.isWakeArmed) return;
-    this.isAwakeCapturing = true;
-    this.committedBuffer = '';
-    this.wakeSlotIndex = -1;
-    this.wakeSlotCommitted = false;
-    try {
-      this.recognition?.start();
-    } catch { }
-    this.emitState();
-    this.resetSilenceTimer();
   }
 
   public stopSpeaking() {
@@ -345,6 +451,8 @@ export class ZenVoiceEngine {
       isWakeArmed: this.isWakeArmed,
       isAwakeCapturing: this.isAwakeCapturing,
       isSpeaking: this.isSpeaking,
+      clapLevel: this.clapLevel,
+      clapCount: this.clapCount,
     });
   }
 }

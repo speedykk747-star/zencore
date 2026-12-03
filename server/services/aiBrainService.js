@@ -1,209 +1,353 @@
 import { GoogleGenAI } from '@google/genai';
 import { TOOL_SCHEMAS, executeTool } from './toolRegistry.js';
-import * as storageService from './storageService.js';
 
-const apiKey = process.env.AI_API_KEY?.trim();
-const isLiveBrain = Boolean(apiKey && !apiKey.startsWith('stub'));
-const ai = isLiveBrain ? new GoogleGenAI({ apiKey }) : null;
+const GEMINI_DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const GROQ_DEFAULT_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
-const MODEL_CHAIN = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-2.5-flash-lite',
-];
+// Ephemeral warm-instance cooldowns (safe on serverless cold starts)
+const keyCooldowns = new Map();
 
-const DEFAULT_CORE_PERSONA =
-  'PERSONA: Your name is ZEN. Address the user as K. You are calm, sharp, dryly witty, fiercely loyal, and concise. Keep replies crisp (1-3 short plain-text sentences without markdown bullets or asterisks so voice synthesis sounds natural), and act like a sharp co-pilot rather than a robotic form-filler.';
-
-const GEMINI_TOOLS = [
-  {
-    functionDeclarations: TOOL_SCHEMAS.map((tool) => ({
-      name: tool.name,
-      description: tool.description,
-      parametersJsonSchema: tool.parameters,
-    })),
-  },
-];
-
-// 60s in-memory cache so casual greetings don't trigger redundant Supabase reads
-let memoryCache = { expiresAt: 0, items: [] };
-
-async function getCachedMemories(forceRefresh = false) {
-  const now = Date.now();
-  if (!forceRefresh && memoryCache.expiresAt > now && memoryCache.items.length > 0) {
-    return memoryCache.items;
-  }
-  const items = await storageService.getMemories().catch(() => []);
-  memoryCache = { expiresAt: now + 60_000, items };
-  return items;
-}
-
-function withTimeout(promise, ms, label) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
-async function generateWithFallback(params) {
-  let lastError;
-  for (const model of MODEL_CHAIN) {
-    try {
-      const response = await withTimeout(
-        ai.models.generateContent({ ...params, model }),
-        8000,
-        model
-      );
-      return { response, activeModel: model };
-    } catch (err) {
-      lastError = err;
-      console.error(`[JARVIS] Model ${model} failed:`, err?.message || err);
+function parseKeyPool(multiEnvVar, singleFallbackVar) {
+  const combined = [multiEnvVar || '', singleFallbackVar || ''].join(',');
+  const seen = new Set();
+  const keys = [];
+  for (const raw of combined.split(',')) {
+    const trimmed = raw.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      keys.push(trimmed);
     }
   }
-  throw lastError;
+  return keys;
 }
 
-export function getBrainStatus() {
+function getKeyPools() {
   return {
-    mode: isLiveBrain ? MODEL_CHAIN[0] : 'unconfigured',
-    apiKeyConfigured: isLiveBrain,
-    registeredTools: TOOL_SCHEMAS.map((t) => t.name),
+    gemini: parseKeyPool(process.env.GEMINI_KEYS, process.env.AI_API_KEY),
+    groq: parseKeyPool(process.env.GROQ_KEYS, process.env.GROQ_API_KEY),
   };
 }
 
-export async function processMessage(message, history = []) {
-  const cleanMessage = String(message ?? '').trim();
-  const safeHistory = Array.isArray(history) ? history.slice(-8) : [];
-
-  if (!ai) {
-    throw new Error('AI_API_KEY is missing or still set to a stub value.');
+function fisherYatesShuffle(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
   }
+  return copy;
+}
 
-  const allMemories = await getCachedMemories();
-  const systemMemories = allMemories
-    .filter((m) => m.category === 'system')
-    .map((m) => m.fact)
-    .join('\n');
-  const userMemories = allMemories
+function isKeyCooledDown(key) {
+  const until = keyCooldowns.get(key);
+  if (!until) return true;
+  if (Date.now() > until) {
+    keyCooldowns.delete(key);
+    return true;
+  }
+  return false;
+}
+
+function markKeyCooldown(key, ms = 45_000) {
+  keyCooldowns.set(key, Date.now() + ms);
+}
+
+function buildSystemInstruction(state) {
+  const nowIst = new Date().toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'full',
+    timeStyle: 'short',
+  });
+
+  const activeMemories = (state?.memories || [])
     .filter((m) => m.category !== 'system')
-    .slice(0, 12)
+    .slice(0, 8)
     .map((m) => `- [${m.category}] ${m.fact}`)
     .join('\n');
 
-  const systemInstruction = [
-    systemMemories || DEFAULT_CORE_PERSONA,
-    `Current IST time: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}`,
-    userMemories ? `Known User Context:\n${userMemories}` : '',
-    '',
+  const pendingTasks = (state?.tasks || [])
+    .filter((t) => t.status !== 'completed')
+    .slice(0, 6)
+    .map((t) => `- (${t.id}) [${t.priority}] ${t.title}`)
+    .join('\n');
+
+  return [
+    'You are ZEN, a sharp, ultra-fast, loyal personal AI assistant built for K.',
+    `Current local time in Chennai, India: ${nowIst} IST.`,
     'Behavior Rules:',
-    '- For greetings ("good morning", "hey"), casual conversation, or general Q&A, reply naturally in character WITHOUT calling any tools or touching the database.',
+    '- Reply concisely, directly, and naturally in plain spoken text—never use markdown asterisks, bullet symbols, or code blocks unless explicitly asked so voice synthesis reads smoothly.',
     '- Use get_weather when asked about current weather, temperature, rain, or forecasts.',
-    '- Use search_wikipedia when asked about historical facts, definitions, people, science, or encyclopedic topics.',
-    '- Use web_search when asked about live news, current events, prices, or anything requiring up-to-date web results.',
-    '- ONLY call save_memory when the user explicitly asks you to remember/save a personal fact or preference.',
-    '- ONLY call create_task when the user explicitly asks to add a task, reminder, or to-do.',
-    '- ONLY call get_briefing when the user asks for their briefing, schedule, or pending tasks.',
-    '- Never use asterisks, bullet lists, or markdown formatting so text-to-speech reads smoothly.',
-    '- Use web_search (NOT search_wikipedia) whenever asked about current news, today\'s updates, recent events, or anything happening right now.',
+    '- Use web_search (NOT search_wikipedia) whenever asked about current news, live headlines, recent events, or anything happening right now.',
     '- Use search_wikipedia ONLY for static historical facts, biographies, science concepts, or definitions.',
+    '- ONLY call save_memory when explicitly asked to remember or save a personal fact.',
+    '- ONLY call create_task when explicitly asked to add a task, reminder, or to-do.',
+    '- ONLY call complete_task when explicitly asked to mark a task done.',
+    '- ONLY call get_briefing when asked for a status briefing, schedule, or pending tasks.',
+    activeMemories ? `\nStored Memories:\n${activeMemories}` : '',
+    pendingTasks ? `\nPending Tasks:\n${pendingTasks}` : '',
   ]
     .filter(Boolean)
     .join('\n');
+}
 
-  // Gemini requires multiturn contents to start with 'user' and strictly alternate
-  const normalizedHistory = [];
-  for (const turn of safeHistory) {
-    if (!turn?.content) continue;
-    const role = turn.role === 'assistant' ? 'model' : 'user';
-    if (normalizedHistory.length === 0 && role !== 'user') continue;
-    if (normalizedHistory.at(-1)?.role === role) continue;
-    normalizedHistory.push({ role, parts: [{ text: String(turn.content) }] });
+function classifyQueryIntent(userMessage) {
+  const msg = userMessage.toLowerCase();
+  if (/\b(use groq|test groq|via groq|with groq)\b/.test(msg)) return 'force-groq';
+  if (/\b(use gemini|test gemini|via gemini|with gemini)\b/.test(msg)) return 'force-gemini';
+
+  const needsLiveOrStateTool =
+    /\b(weather|temperature|rain|forecast|news|headlines|happening|latest|today|wiki|wikipedia|who is|what is|define|remember|save|memory|task|todo|to-do|remind|briefing|schedule|complete|done)\b/.test(
+      msg
+    );
+
+  return needsLiveOrStateTool ? 'tool-heavy' : 'fast-chat';
+}
+
+function buildCandidateQueue(intent, pools) {
+  const makeEntries = (provider, keys, model) => {
+    const indexed = keys.map((key, idx) => ({
+      provider,
+      key,
+      slot: idx + 1,
+      model,
+    }));
+    const healthy = fisherYatesShuffle(indexed.filter((e) => isKeyCooledDown(e.key)));
+    const cooled = fisherYatesShuffle(indexed.filter((e) => !isKeyCooledDown(e.key)));
+    return [...healthy, ...cooled];
+  };
+
+  const geminiEntries = makeEntries('gemini', pools.gemini, GEMINI_DEFAULT_MODEL);
+  const groqEntries = makeEntries('groq', pools.groq, GROQ_DEFAULT_MODEL);
+
+  if (intent === 'force-groq') return [...groqEntries, ...geminiEntries];
+  if (intent === 'force-gemini') return [...geminiEntries, ...groqEntries];
+  // Fast conversational queries hit Groq LPU first; tool-heavy God's Eye queries hit Gemini first
+  if (intent === 'fast-chat' && groqEntries.length > 0) {
+    return [...groqEntries, ...geminiEntries];
   }
-  if (normalizedHistory.at(-1)?.role === 'user') {
-    normalizedHistory.pop();
-  }
+  return [...geminiEntries, ...groqEntries];
+}
+
+// Execute full turn + tool loop on Gemini
+async function runGeminiTurn({ apiKey, model, systemInstruction, history, userMessage, toolLogs }) {
+  const ai = new GoogleGenAI({ apiKey });
 
   const contents = [
-    ...normalizedHistory,
-    { role: 'user', parts: [{ text: cleanMessage }] },
+    ...history.map((h) => ({
+      role: h.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: h.content }],
+    })),
+    { role: 'user', parts: [{ text: userMessage }] },
   ];
 
-  const tool_logs = [];
-  let finalReply = '';
-  let usedModel = MODEL_CHAIN[0];
-  let mutatedDatabase = false;
+  const tools = [
+    {
+      functionDeclarations: TOOL_SCHEMAS.map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      })),
+    },
+  ];
 
-  for (let step = 0; step < 3; step++) {
-    const { response, activeModel } = await generateWithFallback({
+  for (let step = 0; step < 4; step++) {
+    const response = await ai.models.generateContent({
+      model,
       contents,
       config: {
         systemInstruction,
-        tools: GEMINI_TOOLS,
-        temperature: 0.5,
+        tools,
+        temperature: 0.6,
       },
     });
-    usedModel = activeModel;
 
-    const calls = response.functionCalls;
-    if (!calls || calls.length === 0) {
-      finalReply = response.text?.trim() || 'At your service.';
-      break;
+    const candidateContent = response.candidates?.[0]?.content;
+    const parts = candidateContent?.parts || [];
+    const fnCalls = parts.filter((p) => p.functionCall).map((p) => p.functionCall);
+
+    if (fnCalls.length === 0) {
+      const text = (response.text || '').trim();
+      if (!text) throw new Error('Gemini returned empty response');
+      return text;
     }
 
-    const modelContent = response.candidates?.[0]?.content;
-    if (modelContent) contents.push(modelContent);
+    contents.push(candidateContent);
+    const fnResponses = [];
 
-    const responseParts = [];
-    for (const call of calls) {
-      const logEntry = await executeTool(call.name, call.args || {});
-      tool_logs.push(logEntry);
-      if (call.name === 'save_memory' || call.name === 'create_task') {
-        mutatedDatabase = true;
-      }
-      responseParts.push({
+    for (const call of fnCalls) {
+      const log = await executeTool(call.name, call.args || {});
+      toolLogs.push(log);
+      fnResponses.push({
         functionResponse: {
           name: call.name,
-          response:
-            logEntry.status === 'ok'
-              ? logEntry.result
-              : { error: logEntry.result?.error || 'Tool failed' },
+          response: log.result,
         },
       });
     }
 
-    if (mutatedDatabase) {
-      await getCachedMemories(true);
-    }
-
-    // Fast-path: skip the 2nd Gemini round-trip for simple memory/task writes
-    const allSimpleWrites = calls.every(
-      (c) => c.name === 'save_memory' || c.name === 'create_task'
-    );
-    if (allSimpleWrites && tool_logs.every((l) => l.status === 'ok')) {
-      const actions = tool_logs.map((l) =>
-        l.tool === 'save_memory'
-          ? `Noted: ${l.result?.memory?.fact || 'saved to memory'}.`
-          : `Added task: ${l.result?.task?.title || 'task created'}.`
-      );
-      finalReply = actions.join(' ');
-      break;
-    }
-
-    contents.push({ role: 'user', parts: responseParts });
+    contents.push({ role: 'user', parts: fnResponses });
   }
 
-  // Only fetch full state when a tool ran, saving DB round-trips during casual chat
-  const state = tool_logs.length > 0 ? await storageService.getState().catch(() => null) : null;
+  throw new Error('Gemini exceeded maximum tool-call steps');
+}
+
+// Execute full turn + OpenAI-compatible tool loop on Groq
+async function runGroqTurn({ apiKey, model, systemInstruction, history, userMessage, toolLogs }) {
+  const messages = [
+    { role: 'system', content: systemInstruction },
+    ...history.map((h) => ({
+      role: h.role === 'assistant' ? 'assistant' : 'user',
+      content: h.content,
+    })),
+    { role: 'user', content: userMessage },
+  ];
+
+  const tools = TOOL_SCHEMAS.map((t) => ({
+    type: 'function',
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    },
+  }));
+
+  for (let step = 0; step < 4; step++) {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        tools,
+        tool_choice: 'auto',
+        temperature: 0.6,
+        max_tokens: 700,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      const err = new Error(`Groq HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+      err.status = res.status;
+      throw err;
+    }
+
+    const data = await res.json();
+    const choiceMsg = data.choices?.[0]?.message;
+    if (!choiceMsg) throw new Error('Groq returned no message choice');
+
+    const toolCalls = choiceMsg.tool_calls || [];
+    if (toolCalls.length === 0) {
+      const text = (choiceMsg.content || '').trim();
+      if (!text) throw new Error('Groq returned empty text');
+      return text;
+    }
+
+    messages.push(choiceMsg);
+
+    for (const tc of toolCalls) {
+      const fnName = tc.function?.name;
+      let parsedArgs = {};
+      try {
+        parsedArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+      } catch {
+        parsedArgs = {};
+      }
+
+      const log = await executeTool(fnName, parsedArgs);
+      toolLogs.push(log);
+
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        content: JSON.stringify(log.result),
+      });
+    }
+  }
+
+  throw new Error('Groq exceeded maximum tool-call steps');
+}
+
+export async function processAgentTurn({ message, history = [], state }) {
+  const pools = getKeyPools();
+  const intent = classifyQueryIntent(message);
+  const candidates = buildCandidateQueue(intent, pools);
+  const systemInstruction = buildSystemInstruction(state);
+
+  if (candidates.length === 0) {
+    return {
+      reply: 'No AI API keys are configured in Vercel. Add AI_API_KEY, GEMINI_KEYS, or GROQ_KEYS.',
+      tool_logs: [],
+      brain: 'UNCONFIGURED',
+    };
+  }
+
+  const failures = [];
+
+  for (const candidate of candidates) {
+    const turnToolLogs = [];
+    const startedAt = Date.now();
+
+    try {
+      const reply =
+        candidate.provider === 'groq'
+          ? await runGroqTurn({
+            apiKey: candidate.key,
+            model: candidate.model,
+            systemInstruction,
+            history,
+            userMessage: message,
+            toolLogs: turnToolLogs,
+          })
+          : await runGeminiTurn({
+            apiKey: candidate.key,
+            model: candidate.model,
+            systemInstruction,
+            history,
+            userMessage: message,
+            toolLogs: turnToolLogs,
+          });
+
+      const latencyMs = Date.now() - startedAt;
+      const brainTag = `${candidate.provider.toUpperCase()} · ${candidate.model} [Key #${candidate.slot}]`;
+
+      const routerTelemetryLog = {
+        id: `exec_router_${Date.now()}`,
+        tool: 'brain_router',
+        status: 'ok',
+        args: { intent, selected: brainTag },
+        result: {
+          provider: candidate.provider,
+          model: candidate.model,
+          key_slot: candidate.slot,
+          latency_ms: latencyMs,
+          failovers: failures.length,
+        },
+        durationMs: latencyMs,
+        timestamp: new Date().toISOString(),
+      };
+
+      return {
+        reply,
+        tool_logs: [routerTelemetryLog, ...turnToolLogs],
+        brain: brainTag,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isRateOrAuth = /\b(429|401|403|503|quota|rate|limit)\b/i.test(msg);
+      if (isRateOrAuth) {
+        markKeyCooldown(candidate.key, 60_000);
+      }
+      failures.push(`${candidate.provider}#${candidate.slot}: ${msg}`);
+    }
+  }
 
   return {
-    reply: finalReply || 'Done.',
-    tool_logs,
-    state,
-    timestamp: new Date().toISOString(),
-    meta: {
-      brain: usedModel,
-      historyCount: normalizedHistory.length,
-    },
+    reply: `All ${candidates.length} configured AI keys failed or hit rate limits. Details: ${failures.join(' | ')}`,
+    tool_logs: [],
+    brain: 'EXHAUSTED',
   };
 }
