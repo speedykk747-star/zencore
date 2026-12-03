@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import * as storageService from './storageService.js';
+import { sendCallInviteEmail } from './emailService.js';
 
 export const TOOL_SCHEMAS = [
   {
@@ -110,6 +111,29 @@ export const TOOL_SCHEMAS = [
         },
       },
       required: ['query'],
+    },
+  },
+  {
+    name: 'initiate_guest_call',
+    description:
+      'Create a temporary 30-minute voice call room and email an invite link to a guest so ZEN can speak with them on behalf of K.',
+    parameters: {
+      type: 'object',
+      properties: {
+        recipient_name: {
+          type: 'string',
+          description: 'Name of the person to call.',
+        },
+        recipient_email: {
+          type: 'string',
+          description: 'Email address of the recipient.',
+        },
+        objective: {
+          type: 'string',
+          description: 'What ZEN should ask or tell the recipient on the call.',
+        },
+      },
+      required: ['recipient_name', 'recipient_email', 'objective'],
     },
   },
 ];
@@ -365,6 +389,49 @@ export async function executeTool(toolName, rawArgs = {}) {
       }
       case 'web_search': {
         result = await fetchWebSearch(rawArgs.query);
+        break;
+      }
+      case 'initiate_guest_call': {
+        const recipientName = String(rawArgs.recipient_name ?? '').trim();
+        const recipientEmail = String(rawArgs.recipient_email ?? '').trim();
+        const objective = String(rawArgs.objective ?? '').trim();
+        if (!recipientName || !recipientEmail || !objective) {
+          throw new Error('recipient_name, recipient_email, and objective are required.');
+        }
+
+        const initialGreeting = `Hi ${recipientName}, this is ZEN calling on behalf of K. ${objective}`;
+        const room = await storageService.createCallRoom({
+          recipientName,
+          recipientEmail,
+          objective,
+          initialGreeting,
+        });
+
+        const baseUrl = (
+          process.env.PUBLIC_APP_URL ||
+          process.env.APP_URL ||
+          (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000')
+        )
+          .trim()
+          .replace(/\/+$/, '');
+        const callUrl = `${baseUrl}/call/${room.id}`;
+
+        const emailInfo = await sendCallInviteEmail({
+          to: recipientEmail,
+          recipientName,
+          callUrl,
+          callerName: 'K',
+        });
+
+        result = {
+          initiated: true,
+          roomId: room.id,
+          recipientName: room.recipientName,
+          recipientEmail: room.recipientEmail,
+          callUrl,
+          expiresAt: room.expiresAt,
+          messageId: emailInfo.messageId,
+        };
         break;
       }
       default:

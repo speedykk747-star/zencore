@@ -126,6 +126,10 @@ function buildSystemInstruction(state = {}) {
     '- ONLY call create_task when explicitly asked to add a task, reminder, or to-do.',
     '- ONLY call complete_task when explicitly asked to mark a task done.',
     '- ONLY call get_briefing when asked for a status briefing, schedule, or pending tasks.',
+    '- Guest Call Protocol (whenever K asks to call, ring, or reach out to someone):',
+    '  1. Check Memory First: Scan the Saved Database Memories and Core System Memory below for that person\'s email address. If found, pass it straight into initiate_guest_call immediately without asking K.',
+    '  2. Ask for Email If Missing: If no email address exists in memory for that person, do NOT guess or fail—ask K directly in one short spoken sentence (e.g., "I don\'t have Rahul\'s email yet—what\'s his Gmail ID?") and hold the pending call objective in conversation context.',
+    '  3. Save & Dispatch Immediately: As soon as K provides the email ID in the next turn, automatically call save_memory with "<recipient_name>\'s email is <email>" (category "personal") AND immediately invoke initiate_guest_call with the original objective in the same turn so K never has to repeat the command.',
     systemMemories ? `\nCore System Memory & Operator Identity:\n${systemMemories}` : '',
     userMemories ? `\nSaved Database Memories:\n${userMemories}` : '',
     pendingTasks ? `\nPending Tasks:\n${pendingTasks}` : '',
@@ -140,9 +144,9 @@ function classifyQueryIntent(userMessage) {
   if (/\b(use gemini|test gemini|via gemini|with gemini)\b/.test(msg)) return 'force-gemini';
 
   const needsLiveOrStateTool =
-    /\b(weather|temperature|rain|forecast|news|headlines|happening|latest|today|wiki|wikipedia|who is|what is|define|remember|save|memory|task|todo|to-do|remind|briefing|schedule|complete|done)\b/.test(
+    /\b(weather|temperature|rain|forecast|news|headlines|happening|latest|today|wiki|wikipedia|who is|what is|define|remember|save|memory|task|todo|to-do|remind|briefing|schedule|complete|done|call|ring|email|gmail|invite)\b/.test(
       msg
-    );
+    ) || msg.includes('@');
 
   return needsLiveOrStateTool ? 'tool-heavy' : 'fast-chat';
 }
@@ -403,6 +407,106 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
   };
 }
 
+export async function processGuestCallTurn({ room, guestMessage }) {
+  const cleanMessage = String(guestMessage || '').trim();
+  if (!cleanMessage) {
+    return { reply: 'Sorry, I did not catch that. Could you repeat?', ended: false, summary: null };
+  }
+
+  const pools = getKeyPools();
+  const candidates = buildCandidateQueue('fast-chat', pools);
+  if (candidates.length === 0) {
+    return {
+      reply: 'AI voice routing is currently unavailable. Please let K know directly.',
+      ended: true,
+      summary: `Guest call with ${room.recipientName} failed: no AI keys configured.`,
+    };
+  }
+
+  const systemInstruction = [
+    'You are ZEN, a calm, polite, concise AI voice assistant speaking on a live guest voice call on behalf of K.',
+    `You are speaking with ${room.recipientName}.`,
+    `Call Objective: ${room.objective}`,
+    'Strict Rules:',
+    '- Stay strictly focused on the Call Objective above. Never reveal or reference any private information outside this call.',
+    '- Reply in 1 to 2 short, natural plain-text sentences suitable for spoken voice synthesis (no markdown, no asterisks, no bullet points).',
+    '- Once the Call Objective is clearly answered/resolved OR the guest says goodbye / wants to end the call, say a brief polite closing and append [END_CALL] at the very end of your reply.',
+  ].join('\n');
+
+  const history = (Array.isArray(room?.transcript) ? room.transcript : []).map((t) => ({
+    role: t.role === 'assistant' ? 'assistant' : 'user',
+    content: String(t.content || ''),
+  }));
+
+  for (const candidate of candidates) {
+    try {
+      let rawText = '';
+      if (candidate.provider === 'groq') {
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${candidate.key}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: candidate.model,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              ...history,
+              { role: 'user', content: cleanMessage },
+            ],
+            temperature: 0.5,
+            max_tokens: 240,
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          throw new Error(`Groq HTTP ${res.status}: ${errBody.slice(0, 120)}`);
+        }
+        const data = await res.json();
+        rawText = String(data.choices?.[0]?.message?.content || '').trim();
+      } else {
+        const ai = new GoogleGenAI({ apiKey: candidate.key });
+        const contents = [
+          ...history.map((h) => ({
+            role: h.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: h.content }],
+          })),
+          { role: 'user', parts: [{ text: cleanMessage }] },
+        ];
+        const response = await ai.models.generateContent({
+          model: candidate.model,
+          contents,
+          config: { systemInstruction, temperature: 0.5 },
+        });
+        rawText = String(response.text || '').trim();
+      }
+
+      if (!rawText) throw new Error('Empty guest call response');
+
+      const ended = /\[END_CALL\]/i.test(rawText);
+      const reply = rawText.replace(/\[END_CALL\]/gi, '').trim();
+      const summary = ended
+        ? `Guest call with ${room.recipientName} (${room.objective}) completed. Last guest reply: "${cleanMessage.slice(0, 180)}". ZEN closing: "${reply.slice(0, 180)}".`
+        : null;
+
+      return { reply, ended, summary };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/\b(429|401|403|503|quota|rate|limit)\b/i.test(msg)) {
+        markKeyCooldown(candidate.key, 60_000);
+      }
+    }
+  }
+
+  return {
+    reply: 'I am having trouble connecting right now. Please message K directly.',
+    ended: true,
+    summary: `Guest call with ${room.recipientName} ended due to AI router exhaustion.`,
+  };
+}
+
 export async function processMessage(arg1, history = [], state = {}) {
   const payload =
     arg1 && typeof arg1 === 'object' && 'message' in arg1
@@ -415,5 +519,6 @@ export async function processMessage(arg1, history = [], state = {}) {
 export default {
   getBrainStatus,
   processAgentTurn,
+  processGuestCallTurn,
   processMessage,
 };

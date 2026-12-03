@@ -27,14 +27,21 @@ export const DEFAULT_SYSTEM_PROMPT =
 
 const SYSTEM_PROMPT_RECORD_ID = 'sys_custom_prompt';
 const CLAIMED_PASSCODE_RECORD_ID = 'sys_claimed_passcode';
+const CALL_ROOM_ID_PREFIX = 'sys_call_';
 const INTERNAL_SYSTEM_IDS = new Set([SYSTEM_PROMPT_RECORD_ID, CLAIMED_PASSCODE_RECORD_ID]);
+const CALL_ROOM_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 const memoryStore = {
   tasks: [],
   memories: [CORE_PERSONA_MEMORY],
   claimedPasscodeHash: null,
   customSystemPrompt: null,
+  callRooms: new Map(),
 };
+
+function isInternalSystemRecord(id) {
+  return INTERNAL_SYSTEM_IDS.has(id) || String(id || '').startsWith(CALL_ROOM_ID_PREFIX);
+}
 
 export function getStorageMode() {
   return supabase ? 'supabase' : 'in-memory';
@@ -146,7 +153,7 @@ export async function getMemories() {
         return [CORE_PERSONA_MEMORY];
       }
 
-      const rows = (data ?? []).filter((m) => !INTERNAL_SYSTEM_IDS.has(m.id));
+      const rows = (data ?? []).filter((m) => !isInternalSystemRecord(m.id));
       const hasCore = rows.some((m) => m.id === CORE_PERSONA_MEMORY.id);
 
       if (!hasCore) {
@@ -379,4 +386,129 @@ export async function saveClaimedPasscodeHash(hashRecord) {
   }
   memoryStore.claimedPasscodeHash = hashRecord;
   return true;
+}
+
+// --- Temporary Guest Call Rooms (30-minute TTL) ---
+
+function toCallRecordId(roomId) {
+  return `${CALL_ROOM_ID_PREFIX}${roomId}`;
+}
+
+async function saveCallRoomRecord(room) {
+  memoryStore.callRooms.set(room.id, room);
+  if (supabase) {
+    const { error } = await supabase.from('memories').upsert({
+      id: toCallRecordId(room.id),
+      category: 'system',
+      fact: JSON.stringify(room),
+    });
+    if (error) throw new Error(`Supabase saveCallRoomRecord failed: ${error.message}`);
+  }
+  return room;
+}
+
+export async function createCallRoom({
+  recipientName,
+  recipientEmail,
+  objective,
+  initialGreeting = '',
+}) {
+  const roomId = `call_${crypto.randomBytes(5).toString('hex')}`;
+  const now = Date.now();
+  const room = {
+    id: roomId,
+    recipientName: String(recipientName ?? '').trim() || 'Guest',
+    recipientEmail: String(recipientEmail ?? '').trim(),
+    objective: String(objective ?? '').trim(),
+    initialGreeting:
+      String(initialGreeting ?? '').trim() ||
+      `Hi ${String(recipientName ?? 'there').trim() || 'there'}, this is ZEN calling on behalf of K.`,
+    status: 'active',
+    transcript: [],
+    summary: null,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + CALL_ROOM_TTL_MS).toISOString(),
+    completedAt: null,
+  };
+
+  if (room.initialGreeting) {
+    room.transcript.push({
+      role: 'assistant',
+      content: room.initialGreeting,
+      timestamp: room.createdAt,
+    });
+  }
+
+  return saveCallRoomRecord(room);
+}
+
+export async function getCallRoom(roomId) {
+  const cleanId = String(roomId ?? '').trim();
+  if (!cleanId) return null;
+
+  let room = memoryStore.callRooms.get(cleanId) || null;
+  if (!room && supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('memories')
+        .select('fact')
+        .eq('id', toCallRecordId(cleanId))
+        .maybeSingle();
+      if (!error && data?.fact) {
+        room = JSON.parse(data.fact);
+        memoryStore.callRooms.set(cleanId, room);
+      }
+    } catch (err) {
+      console.error('Supabase getCallRoom error:', err);
+      return null;
+    }
+  }
+
+  if (!room) return null;
+
+  const isExpired = Boolean(room.expiresAt && Date.now() > Date.parse(room.expiresAt));
+  if (isExpired && room.status === 'active') {
+    room = { ...room, status: 'expired' };
+    await saveCallRoomRecord(room).catch(() => {});
+  }
+
+  return room;
+}
+
+export async function appendCallTurn(roomId, { role, content }) {
+  const room = await getCallRoom(roomId);
+  if (!room) throw new Error('Call room not found.');
+  if (room.status === 'expired') throw new Error('Call room has expired.');
+  if (room.status === 'completed') throw new Error('Call room is already completed.');
+
+  const cleanContent = String(content ?? '').trim();
+  if (!cleanContent) return room;
+
+  const updated = {
+    ...room,
+    transcript: [
+      ...(Array.isArray(room.transcript) ? room.transcript : []),
+      {
+        role: role === 'assistant' ? 'assistant' : 'guest',
+        content: cleanContent.slice(0, 2000),
+        timestamp: new Date().toISOString(),
+      },
+    ],
+  };
+
+  return saveCallRoomRecord(updated);
+}
+
+export async function completeCallRoom(roomId, summary = null) {
+  const room = await getCallRoom(roomId);
+  if (!room) return null;
+
+  const updated = {
+    ...room,
+    status: 'completed',
+    summary: summary ? String(summary).trim().slice(0, 500) : room.summary,
+    completedAt: new Date().toISOString(),
+  };
+
+  return saveCallRoomRecord(updated);
 }

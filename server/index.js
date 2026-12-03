@@ -256,6 +256,99 @@ export function createApiApp() {
     }
   });
 
+  // Public Guest Call Room API (no operator auth — scoped strictly to roomId)
+  app.get('/api/call/:roomId', async (req, res) => {
+    try {
+      const room = await storageService.getCallRoom(req.params.roomId);
+      if (!room) {
+        return res.status(404).json({ error: 'Call room not found.' });
+      }
+      if (room.status === 'expired' || room.status === 'completed') {
+        return res.status(410).json({
+          error:
+            room.status === 'expired'
+              ? 'This call room has expired.'
+              : 'This call has already ended.',
+          status: room.status,
+          recipientName: room.recipientName,
+        });
+      }
+      return res.json({
+        recipientName: room.recipientName,
+        status: room.status,
+        initialGreeting: room.initialGreeting,
+      });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load call room.',
+      });
+    }
+  });
+
+  app.post('/api/call/:roomId/turn', async (req, res) => {
+    try {
+      const roomId = req.params.roomId;
+      const room = await storageService.getCallRoom(roomId);
+      if (!room) {
+        return res.status(404).json({ error: 'Call room not found.' });
+      }
+      if (room.status !== 'active') {
+        return res.status(410).json({
+          error:
+            room.status === 'expired'
+              ? 'This call room has expired.'
+              : 'This call has already ended.',
+          ended: true,
+        });
+      }
+
+      if (req.body?.endCall === true) {
+        const transcriptCount = Array.isArray(room.transcript) ? room.transcript.length : 0;
+        const summary = `Guest call with ${room.recipientName} (${room.objective}) ended by guest after ${transcriptCount} turns.`;
+        await storageService.completeCallRoom(roomId, summary);
+        await storageService.addMemory({ category: 'general', fact: summary }).catch(() => {});
+        return res.json({ reply: 'Goodbye.', ended: true });
+      }
+
+      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      if (!rawMessage) {
+        return res.status(400).json({ error: 'A non-empty message string is required.' });
+      }
+
+      const updatedRoom = await storageService.appendCallTurn(roomId, {
+        role: 'guest',
+        content: rawMessage,
+      });
+
+      const turnResult = await aiBrainService.processGuestCallTurn({
+        room: updatedRoom,
+        guestMessage: rawMessage,
+      });
+
+      await storageService.appendCallTurn(roomId, {
+        role: 'assistant',
+        content: turnResult.reply,
+      });
+
+      if (turnResult.ended) {
+        const summary =
+          turnResult.summary ||
+          `Guest call with ${room.recipientName} (${room.objective}) completed.`;
+        await storageService.completeCallRoom(roomId, summary);
+        await storageService.addMemory({ category: 'general', fact: summary }).catch(() => {});
+      }
+
+      return res.json({
+        reply: turnResult.reply,
+        ended: Boolean(turnResult.ended),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to process guest call turn.',
+      });
+    }
+  });
+
   // POST /api/cron/briefing — Protected by x-cron-secret header check against process.env.APP_SECRET
   app.post('/api/cron/briefing', async (req, res) => {
     try {

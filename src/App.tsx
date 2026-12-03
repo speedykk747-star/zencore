@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AuthGate } from './components/AuthGate';
 import { CommandConsole } from './components/CommandConsole';
 import { DataDrawer } from './components/DataDrawer';
+import { GuestCallView } from './components/GuestCallView';
 import { TopTelemetryBar } from './components/TopTelemetryBar';
 import {
   authenticatePasscode,
@@ -70,6 +71,19 @@ function loadStoredSettings(): FrontendSettings {
 }
 
 export default function App() {
+  const guestCallMatch =
+    typeof window !== 'undefined'
+      ? window.location.pathname.match(/^\/call\/([a-zA-Z0-9_-]+)\/?$/)
+      : null;
+
+  if (guestCallMatch) {
+    return <GuestCallView roomId={guestCallMatch[1]} />;
+  }
+
+  return <OperatorHud />;
+}
+
+function OperatorHud() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [isLoadingStatus, setIsLoadingStatus] = useState(true);
 

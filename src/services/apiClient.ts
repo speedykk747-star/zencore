@@ -171,3 +171,26 @@ export async function resetSystemPromptApi(token: string): Promise<SystemPromptR
   });
   return parseResponse<SystemPromptResponse>(res);
 }
+
+export interface GuestCallRoomMeta {
+  recipientName: string;
+  status: 'active' | 'completed' | 'expired';
+  initialGreeting: string;
+}
+
+export async function fetchGuestCallRoom(roomId: string): Promise<GuestCallRoomMeta> {
+  const res = await fetch(`/api/call/${encodeURIComponent(roomId)}`);
+  return parseResponse<GuestCallRoomMeta>(res);
+}
+
+export async function sendGuestCallTurn(
+  roomId: string,
+  payload: { message?: string; endCall?: boolean },
+): Promise<{ reply: string; ended: boolean }> {
+  const res = await fetch(`/api/call/${encodeURIComponent(roomId)}/turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<{ reply: string; ended: boolean }>(res);
+}
