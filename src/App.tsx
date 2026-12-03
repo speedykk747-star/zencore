@@ -31,6 +31,15 @@ import type {
 const SESSION_TOKEN_KEY = 'zen_session_token';
 const SETTINGS_STORAGE_KEY = 'zen_frontend_settings';
 
+function isLongExplanation(text: string): boolean {
+  const clean = text.trim();
+  if (clean.length > 380) return true;
+  if (clean.includes('```')) return true;
+  if (/\n\s*\n/.test(clean)) return true;
+  if (clean.split('\n').length >= 4) return true;
+  return false;
+}
+
 const DEFAULT_SETTINGS: FrontendSettings = {
   voiceName: '',
   speechRate: 1.03,
@@ -333,6 +342,10 @@ function OperatorHud() {
         };
         setMessages((prev) => [...prev, assistantMsg]);
 
+        if (isLongExplanation(response.reply)) {
+          setViewMode('conversation');
+        }
+
         const shouldMute = isMutedRef.current || !autoSpeakRef.current;
         voiceEngineRef.current?.speak(response.reply, shouldMute);
 
@@ -387,6 +400,9 @@ function OperatorHud() {
         tool_logs: [data.tool_log],
       };
       setMessages((prev) => [...prev, briefingMessage]);
+      if (isLongExplanation(data.briefing.briefingText)) {
+        setViewMode('conversation');
+      }
       const shouldMute = isMutedRef.current || !autoSpeakRef.current;
       voiceEngineRef.current?.speak(data.briefing.briefingText, shouldMute);
       await refreshState();

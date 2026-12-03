@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import * as storageService from './storageService.js';
 import { TOOL_SCHEMAS, executeTool } from './toolRegistry.js';
 
 const GEMINI_DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
@@ -97,7 +98,7 @@ function buildSystemInstruction(state = {}) {
 
   const userMemories = allMemories
     .filter((m) => String(m?.category || '').toLowerCase() !== 'system')
-    .slice(0, 25)
+    .slice(0, 40)
     .map(formatMemoryLine)
     .filter(Boolean)
     .join('\n');
@@ -118,6 +119,7 @@ function buildSystemInstruction(state = {}) {
     `Current local time in Chennai, India: ${nowIst} IST.`,
     'Behavior Rules:',
     '- Always address the user naturally according to the Core System Memory & User Profile below.',
+    '- Active Context Awareness: Treat the Saved Database Memories and Pending Tasks below as ambient background awareness of K\'s ongoing projects, architectural decisions, contacts, preferences, and constraints. Naturally tailor your answers, references, and tool decisions around what is happening in K\'s world—never robotically say "According to my memory..." or "Based on your stored memories...".',
     '- Reply concisely, directly, and naturally in plain spoken text—never use markdown asterisks, bullet symbols, or code blocks unless explicitly asked so voice synthesis reads smoothly.',
     '- Use get_weather when asked about current weather, temperature, rain, or forecasts.',
     '- Use web_search (NOT search_wikipedia) whenever asked about current news, live headlines, recent events, or anything happening right now.',
@@ -319,12 +321,158 @@ async function runGroqTurn({ apiKey, model, systemInstruction, history, userMess
   throw new Error('Groq exceeded maximum tool-call steps');
 }
 
+const DISTILL_TRIVIAL_REGEX =
+  /^(?:hi|hello|hey|yo|ok|okay|k|thanks|thank you|thx|got it|cool|nice|sure|yes|no|yep|nope|alright|bye|good morning|good night)[.!?,\s]*$/i;
+const DISTILL_VALID_CATEGORIES = new Set(['preferences', 'work', 'personal', 'general']);
+
+function parseDistilledJson(rawText) {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const start = cleaned.indexOf('[');
+  const end = cleaned.lastIndexOf(']');
+  if (start === -1 || end === -1 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function extractValuableMemories({
+  userMessage,
+  assistantReply,
+  existingMemories = [],
+}) {
+  const cleanUser = String(userMessage || '').trim();
+  const cleanReply = String(assistantReply || '').trim();
+  if (cleanUser.length < 8 || DISTILL_TRIVIAL_REGEX.test(cleanUser)) {
+    return [];
+  }
+
+  const pools = getKeyPools();
+  const candidates = buildCandidateQueue('fast-chat', pools);
+  if (candidates.length === 0) return [];
+
+  const existingSummary = (Array.isArray(existingMemories) ? existingMemories : [])
+    .filter((m) => String(m?.category || '').toLowerCase() !== 'system')
+    .slice(0, 40)
+    .map((m) => `- ${m.fact || ''}`)
+    .filter(Boolean)
+    .join('\n');
+
+  const distillerSystemPrompt = [
+    'You are a silent background memory distiller for ZEN.',
+    'Evaluate the conversation turn below and extract ONLY durable, high-signal facts worth remembering long-term:',
+    '- Active projects, tech stacks, or architectural decisions',
+    '- Contacts, names, roles, or email addresses',
+    '- Explicit or strongly implied preferences, habits, or workflows',
+    '- Personal, schedule, or hardware/environment constraints',
+    '- Ongoing goals or commitments',
+    'STRICT EXCLUSIONS (return [] if only these are present):',
+    '- Greetings, filler ("ok", "thanks", "got it"), or small talk',
+    '- Transient troubleshooting/debugging noise or one-off weather/news lookups',
+    '- Anything already covered by Existing Memories below',
+    'Output ONLY a valid JSON array of objects: [{"category":"work|preferences|personal|general","fact":"Concise atomic sentence."}]. Return [] if nothing new is worth keeping.',
+  ].join('\n');
+
+  const distillerUserPrompt = [
+    existingSummary ? `Existing Memories:\n${existingSummary}\n` : 'Existing Memories: (none)\n',
+    `User (K): ${cleanUser.slice(0, 1200)}`,
+    `Assistant (ZEN): ${cleanReply.slice(0, 800)}`,
+  ].join('\n');
+
+  for (const candidate of candidates.slice(0, 3)) {
+    try {
+      let rawText = '';
+      if (candidate.provider === 'groq') {
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${candidate.key}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: candidate.model,
+            messages: [
+              { role: 'system', content: distillerSystemPrompt },
+              { role: 'user', content: distillerUserPrompt },
+            ],
+            temperature: 0.1,
+            max_tokens: 300,
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) continue;
+        const data = await res.json();
+        rawText = String(data.choices?.[0]?.message?.content || '');
+      } else {
+        const ai = new GoogleGenAI({ apiKey: candidate.key });
+        const response = await ai.models.generateContent({
+          model: candidate.model,
+          contents: [{ role: 'user', parts: [{ text: distillerUserPrompt }] }],
+          config: { systemInstruction: distillerSystemPrompt, temperature: 0.1 },
+        });
+        rawText = String(response.text || '');
+      }
+
+      const items = parseDistilledJson(rawText);
+      const existingLower = new Set(
+        (Array.isArray(existingMemories) ? existingMemories : [])
+          .map((m) => String(m?.fact || '').trim().toLowerCase())
+          .filter(Boolean),
+      );
+
+      const distilled = [];
+      for (const item of items.slice(0, 3)) {
+        const fact = String(item?.fact || '').trim().slice(0, 280);
+        const catRaw = String(item?.category || 'general').toLowerCase().trim();
+        const category = DISTILL_VALID_CATEGORIES.has(catRaw) ? catRaw : 'general';
+        if (!fact || fact.length < 8) continue;
+        const norm = fact.toLowerCase();
+        if (existingLower.has(norm)) continue;
+        existingLower.add(norm);
+        distilled.push({ category, fact });
+      }
+
+      return distilled;
+    } catch {
+      // Try next candidate silently
+    }
+  }
+
+  return [];
+}
+
+async function distillAndPersistMemories({ userMessage, assistantReply, existingMemories }) {
+  try {
+    const facts = await extractValuableMemories({
+      userMessage,
+      assistantReply,
+      existingMemories,
+    });
+    for (const item of facts) {
+      await storageService.addMemory(item);
+    }
+  } catch {
+    // Background distillation must never disrupt the primary turn
+  }
+}
+
 export async function processAgentTurn({ message, history = [], state = {} }) {
   const cleanMessage = String(message || '').trim();
+  const effectiveState =
+    Array.isArray(state?.memories) && state.memories.length > 0
+      ? state
+      : await storageService.getState().catch(() => state);
+
   const pools = getKeyPools();
   const intent = classifyQueryIntent(cleanMessage);
   const candidates = buildCandidateQueue(intent, pools);
-  const systemInstruction = buildSystemInstruction(state);
+  const systemInstruction = buildSystemInstruction(effectiveState);
 
   if (candidates.length === 0) {
     return {
@@ -375,13 +523,20 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
           key_slot: candidate.slot,
           latency_ms: latencyMs,
           failovers: failures.length,
-          memories_loaded: Array.isArray(state?.memories) ? state.memories.length : 0,
+          memories_loaded: Array.isArray(effectiveState?.memories) ? effectiveState.memories.length : 0,
         },
         durationMs: latencyMs,
         timestamp: new Date().toISOString(),
       };
 
       const allLogs = [routerTelemetryLog, ...turnToolLogs];
+
+      // Background post-turn implicit memory distiller (non-blocking)
+      void distillAndPersistMemories({
+        userMessage: cleanMessage,
+        assistantReply: reply,
+        existingMemories: effectiveState?.memories || [],
+      });
 
       return {
         reply,
@@ -407,6 +562,94 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
   };
 }
 
+export async function generateGuestOpeningLine({ recipientName, objective }) {
+  const cleanName = String(recipientName || 'there').trim() || 'there';
+  const cleanObjective = String(objective || '').trim();
+
+  const fallbackOpening = () => {
+    const cleaned = cleanObjective
+      .replace(/^(?:please\s+)?(?:call\s+\S+\s+and\s+)?/i, '')
+      .replace(/^(?:ask\s+(?:him|her|them)\s+(?:if|whether|to|what|when|where|why|how)\s+)/i, 'check if ')
+      .replace(/^(?:tell\s+(?:him|her|them)\s+(?:that\s+)?)/i, 'let you know that ')
+      .replace(/\bhe's\b/gi, "you're")
+      .replace(/\bshe's\b/gi, "you're")
+      .replace(/\bhe\b/gi, 'you')
+      .replace(/\bshe\b/gi, 'you')
+      .replace(/\bhis\b/gi, 'your')
+      .replace(/\bher\b/gi, 'your')
+      .replace(/\bhim\b/gi, 'you')
+      .trim();
+    return cleaned
+      ? `Hey ${cleanName}, K asked me to reach out and ${cleaned.replace(/[.!?]+$/, '')}.`
+      : `Hey ${cleanName}, this is ZEN calling on behalf of K.`;
+  };
+
+  if (!cleanObjective) {
+    return fallbackOpening();
+  }
+
+  const pools = getKeyPools();
+  const candidates = buildCandidateQueue('fast-chat', pools);
+  if (candidates.length === 0) {
+    return fallbackOpening();
+  }
+
+  const sysPrompt = [
+    'You are ZEN, an AI voice assistant calling a guest on behalf of K.',
+    'Convert K\'s raw instruction into a single natural, warm, conversational spoken opening line addressed directly to the recipient in second person ("you").',
+    'Rules:',
+    '- Output ONLY the spoken opening line (1-2 short plain-text sentences, no quotes, no markdown).',
+    '- NEVER parrot third-person pronouns like "ask if he\'s" or "tell her" verbatim.',
+    '- Example: "ask if he\'s free at 7 PM" -> "Hey Rahul, K asked me to reach out and check if you\'re free around 7 PM today."',
+  ].join('\n');
+
+  const userPrompt = `Recipient: ${cleanName}\nK's Objective: ${cleanObjective}`;
+
+  for (const candidate of candidates.slice(0, 3)) {
+    try {
+      let text = '';
+      if (candidate.provider === 'groq') {
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${candidate.key}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: candidate.model,
+            messages: [
+              { role: 'system', content: sysPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            temperature: 0.4,
+            max_tokens: 120,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) continue;
+        const data = await res.json();
+        text = String(data.choices?.[0]?.message?.content || '').trim();
+      } else {
+        const ai = new GoogleGenAI({ apiKey: candidate.key });
+        const response = await ai.models.generateContent({
+          model: candidate.model,
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          config: { systemInstruction: sysPrompt, temperature: 0.4 },
+        });
+        text = String(response.text || '').trim();
+      }
+
+      if (text) {
+        return text.replace(/^["']|["']$/g, '').replace(/[*#_`~]/g, '').trim();
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return fallbackOpening();
+}
+
 export async function processGuestCallTurn({ room, guestMessage }) {
   const cleanMessage = String(guestMessage || '').trim();
   if (!cleanMessage) {
@@ -424,13 +667,14 @@ export async function processGuestCallTurn({ room, guestMessage }) {
   }
 
   const systemInstruction = [
-    'You are ZEN, a calm, polite, concise AI voice assistant speaking on a live guest voice call on behalf of K.',
-    `You are speaking with ${room.recipientName}.`,
+    'You are ZEN, a natural, polite, conversational AI voice assistant speaking on a live voice call on behalf of K.',
+    `You are speaking directly with ${room.recipientName}.`,
     `Call Objective: ${room.objective}`,
     'Strict Rules:',
-    '- Stay strictly focused on the Call Objective above. Never reveal or reference any private information outside this call.',
-    '- Reply in 1 to 2 short, natural plain-text sentences suitable for spoken voice synthesis (no markdown, no asterisks, no bullet points).',
-    '- Once the Call Objective is clearly answered/resolved OR the guest says goodbye / wants to end the call, say a brief polite closing and append [END_CALL] at the very end of your reply.',
+    '- Stay strictly focused on the Call Objective above. Never expose or reference K\'s private database memories, tasks, or personal data.',
+    '- Speak naturally in 1 to 2 short plain-text sentences suitable for spoken voice synthesis (no markdown, no asterisks, no bullet points).',
+    '- Ask the question or deliver the message clearly. If the guest\'s answer is ambiguous or incomplete, ask one brief, polite clarifying follow-up.',
+    '- Once the Call Objective is clearly resolved/confirmed OR the guest says goodbye, confirm their response warmly and append [END_CALL] at the very end of your reply.',
   ].join('\n');
 
   const history = (Array.isArray(room?.transcript) ? room.transcript : []).map((t) => ({
@@ -518,6 +762,7 @@ export async function processMessage(arg1, history = [], state = {}) {
 
 export default {
   getBrainStatus,
+  generateGuestOpeningLine,
   processAgentTurn,
   processGuestCallTurn,
   processMessage,

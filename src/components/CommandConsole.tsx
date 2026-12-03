@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Mic, Radio, Send, Volume2, VolumeX } from 'lucide-react';
 import type { ChatMessage, ViewMode } from '../types/zen';
 import { ToolExecutionCard } from './ToolExecutionCard';
@@ -56,6 +56,28 @@ export function CommandConsole({
 }: CommandConsoleProps) {
   const [input, setInput] = useState('');
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const hudScrollRef = useRef<HTMLDivElement | null>(null);
+  const [hudMaskStyle, setHudMaskStyle] = useState<string>('none');
+
+  const updateHudFadeMask = useCallback(() => {
+    const el = hudScrollRef.current;
+    if (!el) {
+      setHudMaskStyle('none');
+      return;
+    }
+    const { scrollTop, scrollHeight, clientHeight } = el;
+    const isOverflowing = scrollHeight > clientHeight + 2;
+    if (!isOverflowing) {
+      setHudMaskStyle('none');
+      return;
+    }
+
+    const canScrollUp = scrollTop > 4;
+    const canScrollDown = scrollTop + clientHeight < scrollHeight - 4;
+    const topStop = canScrollUp ? 'transparent 0%, black 18%' : 'black 0%';
+    const bottomStop = canScrollDown ? 'black 82%, transparent 100%' : 'black 100%';
+    setHudMaskStyle(`linear-gradient(to bottom, ${topStop}, ${bottomStop})`);
+  }, []);
 
   useEffect(() => {
     if (viewMode === 'conversation') {
@@ -71,6 +93,23 @@ export function CommandConsole({
     }
     return null;
   }, [messages]);
+
+  useEffect(() => {
+    if (viewMode !== 'hud') return;
+    updateHudFadeMask();
+    const el = hudScrollRef.current;
+    if (!el) return;
+
+    const ro = new ResizeObserver(() => updateHudFadeMask());
+    ro.observe(el);
+    const mo = new MutationObserver(() => updateHudFadeMask());
+    mo.observe(el, { childList: true, subtree: true, characterData: true });
+
+    return () => {
+      ro.disconnect();
+      mo.disconnect();
+    };
+  }, [viewMode, latestAssistantMessage?.id, updateHudFadeMask]);
 
   async function submitText(text: string) {
     const trimmed = text.trim();
@@ -118,9 +157,17 @@ export function CommandConsole({
             compact={!isHudMode}
           />
 
-          {/* Clean HUD Mode: Word-by-word reveal of ZEN's current response */}
+          {/* Clean HUD Mode: Word-by-word reveal inside fixed-height scroll-fade viewport */}
           {isHudMode && (
-            <div className="mt-6 w-full max-w-2xl px-2 text-center min-h-[3.5rem] flex items-center justify-center">
+            <div
+              ref={hudScrollRef}
+              onScroll={updateHudFadeMask}
+              style={{
+                maskImage: hudMaskStyle,
+                WebkitMaskImage: hudMaskStyle,
+              }}
+              className="mt-5 w-full max-w-2xl max-h-36 sm:max-h-44 overflow-y-auto px-3 py-2 text-center"
+            >
               {isSending ? (
                 <div className="font-mono text-xs tracking-[0.2em] uppercase text-zinc-400 animate-pulse">
                   PROCESSING…

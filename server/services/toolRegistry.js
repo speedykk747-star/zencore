@@ -399,7 +399,11 @@ export async function executeTool(toolName, rawArgs = {}) {
           throw new Error('recipient_name, recipient_email, and objective are required.');
         }
 
-        const initialGreeting = `Hi ${recipientName}, this is ZEN calling on behalf of K. ${objective}`;
+        const { generateGuestOpeningLine } = await import('./aiBrainService.js');
+        const initialGreeting = await generateGuestOpeningLine({
+          recipientName,
+          objective,
+        });
         const room = await storageService.createCallRoom({
           recipientName,
           recipientEmail,

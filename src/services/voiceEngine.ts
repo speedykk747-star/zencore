@@ -1,3 +1,95 @@
+export const ZEN_DEFAULT_VOICE_SETTINGS = {
+  rate: 1.03,
+  pitch: 0.92,
+};
+
+export function pickZenVoice(
+  voices: SpeechSynthesisVoice[],
+  customVoiceName = '',
+): SpeechSynthesisVoice | null {
+  if (!Array.isArray(voices) || voices.length === 0) return null;
+  if (customVoiceName) {
+    const custom = voices.find(
+      (v) => v.name === customVoiceName || v.voiceURI === customVoiceName,
+    );
+    if (custom) return custom;
+  }
+  return (
+    voices.find((v) => /Ryan.*Natural|Guy.*Natural|Prabhat.*Natural/i.test(v.name)) ||
+    voices.find((v) => /Google UK English Male/i.test(v.name)) ||
+    voices.find(
+      (v) => /en-GB|en-IN|en-US/i.test(v.lang) && /Male|Daniel|Rishi|Ravi/i.test(v.name),
+    ) ||
+    voices.find((v) => v.lang.startsWith('en')) ||
+    null
+  );
+}
+
+export function hydrateZenVoices(
+  onVoicesReady?: (voices: SpeechSynthesisVoice[]) => void,
+): () => void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return () => {};
+  }
+  const handleVoices = () => {
+    const voices = window.speechSynthesis.getVoices();
+    onVoicesReady?.(voices);
+  };
+  handleVoices();
+  window.speechSynthesis.addEventListener('voiceschanged', handleVoices);
+  return () => {
+    window.speechSynthesis.removeEventListener('voiceschanged', handleVoices);
+  };
+}
+
+export function speakWithZenVoice(
+  text: string,
+  opts: {
+    voiceName?: string;
+    rate?: number;
+    pitch?: number;
+    muted?: boolean;
+    onStart?: () => void;
+    onEnd?: () => void;
+  } = {},
+): void {
+  const clean = text.replace(/[*#_`~]/g, '').trim();
+  if (
+    typeof window === 'undefined' ||
+    !('speechSynthesis' in window) ||
+    opts.muted ||
+    !clean
+  ) {
+    opts.onEnd?.();
+    return;
+  }
+
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(clean);
+  const voices = window.speechSynthesis.getVoices();
+  const selected = pickZenVoice(voices, opts.voiceName || '');
+  if (selected) {
+    utterance.voice = selected;
+  }
+  utterance.rate =
+    typeof opts.rate === 'number' && Number.isFinite(opts.rate)
+      ? opts.rate
+      : ZEN_DEFAULT_VOICE_SETTINGS.rate;
+  utterance.pitch =
+    typeof opts.pitch === 'number' && Number.isFinite(opts.pitch)
+      ? opts.pitch
+      : ZEN_DEFAULT_VOICE_SETTINGS.pitch;
+
+  utterance.onstart = () => {
+    opts.onStart?.();
+  };
+  utterance.onend = utterance.onerror = () => {
+    opts.onEnd?.();
+  };
+
+  window.speechSynthesis.speak(utterance);
+}
+
 export interface VoiceCallbacks {
   onTranscriptUpdate: (liveText: string) => void;
   onFinalCommand: (commandText: string) => void;
@@ -115,8 +207,8 @@ export class ZenVoiceEngine {
   private callbacks: VoiceCallbacks;
   private preferredVoice: SpeechSynthesisVoice | null = null;
   private customVoiceName: string = '';
-  private speechRate: number = 1.03;
-  private speechPitch: number = 0.92;
+  private speechRate: number = ZEN_DEFAULT_VOICE_SETTINGS.rate;
+  private speechPitch: number = ZEN_DEFAULT_VOICE_SETTINGS.pitch;
 
   constructor(callbacks: VoiceCallbacks) {
     this.callbacks = callbacks;
@@ -137,22 +229,9 @@ export class ZenVoiceEngine {
   }
 
   private initVoiceSelection() {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-
-    const pickVoice = () => {
-      const voices = window.speechSynthesis.getVoices();
-      this.preferredVoice =
-        voices.find((v) => /Ryan.*Natural|Guy.*Natural|Prabhat.*Natural/i.test(v.name)) ||
-        voices.find((v) => /Google UK English Male/i.test(v.name)) ||
-        voices.find(
-          (v) => /en-GB|en-IN|en-US/i.test(v.lang) && /Male|Daniel|Rishi|Ravi/i.test(v.name)
-        ) ||
-        voices.find((v) => v.lang.startsWith('en')) ||
-        null;
-    };
-
-    pickVoice();
-    window.speechSynthesis.onvoiceschanged = pickVoice;
+    hydrateZenVoices((voices) => {
+      this.preferredVoice = pickZenVoice(voices, this.customVoiceName);
+    });
   }
 
   private initSpeechRecognition() {
@@ -411,37 +490,27 @@ export class ZenVoiceEngine {
       return;
     }
 
-    const utterance = new SpeechSynthesisUtterance(clean);
-    const voices = window.speechSynthesis.getVoices();
-    const chosenVoice = this.customVoiceName
-      ? voices.find((v) => v.name === this.customVoiceName || v.voiceURI === this.customVoiceName)
-      : null;
-    if (chosenVoice) {
-      utterance.voice = chosenVoice;
-    } else if (this.preferredVoice) {
-      utterance.voice = this.preferredVoice;
-    }
-    utterance.rate = this.speechRate;
-    utterance.pitch = this.speechPitch;
-
-    utterance.onstart = () => {
-      this.isSpeaking = true;
-      try {
-        this.recognition?.abort();
-      } catch { }
-      this.emitState();
-    };
-
-    utterance.onend = utterance.onerror = () => {
-      this.isSpeaking = false;
-      if (reopenFollowUp && this.isWakeArmed) {
-        this.wakeForCommand();
-      } else {
+    speakWithZenVoice(clean, {
+      voiceName: this.customVoiceName || this.preferredVoice?.name || '',
+      rate: this.speechRate,
+      pitch: this.speechPitch,
+      muted: false,
+      onStart: () => {
+        this.isSpeaking = true;
+        try {
+          this.recognition?.abort();
+        } catch { }
         this.emitState();
-      }
-    };
-
-    window.speechSynthesis.speak(utterance);
+      },
+      onEnd: () => {
+        this.isSpeaking = false;
+        if (reopenFollowUp && this.isWakeArmed) {
+          this.wakeForCommand();
+        } else {
+          this.emitState();
+        }
+      },
+    });
   }
 
   public stopSpeaking() {

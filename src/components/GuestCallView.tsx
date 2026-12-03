@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Phone, PhoneOff } from 'lucide-react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { Mic, MicOff, Phone, PhoneOff, Send } from 'lucide-react';
 import { fetchGuestCallRoom, sendGuestCallTurn, type GuestCallRoomMeta } from '../services/apiClient';
+import { hydrateZenVoices, speakWithZenVoice } from '../services/voiceEngine';
 import { WordRevealText } from './WordRevealText';
 import { ZenVisualizer } from './ZenVisualizer';
 
@@ -20,17 +21,27 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
   const [isThinking, setIsThinking] = useState(false);
   const [zenLine, setZenLine] = useState('');
   const [liveGuestText, setLiveGuestText] = useState('');
+  const [textInput, setTextInput] = useState('');
+  const [speechSupported, setSpeechSupported] = useState(true);
 
   const recognitionRef = useRef<any>(null);
-  const silenceTimerRef = useRef<number | null>(null);
-  const committedRef = useRef('');
-  const latestTextRef = useRef('');
+  const finalizedThisTurnRef = useRef(false);
   const phaseRef = useRef<CallPhase>(phase);
   phaseRef.current = phase;
   const isSpeakingRef = useRef(isSpeaking);
   isSpeakingRef.current = isSpeaking;
   const isThinkingRef = useRef(isThinking);
   isThinkingRef.current = isThinking;
+
+  // Hydrate ZEN voices immediately on page load
+  useEffect(() => {
+    const cleanup = hydrateZenVoices();
+    const SpeechRec =
+      typeof window !== 'undefined' &&
+      ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+    setSpeechSupported(Boolean(SpeechRec));
+    return cleanup;
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -52,10 +63,6 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
   }, [roomId]);
 
   const stopAudioAndMic = useCallback(() => {
-    if (silenceTimerRef.current) {
-      window.clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = null;
-    }
     try {
       recognitionRef.current?.abort();
     } catch {
@@ -74,102 +81,90 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
     };
   }, [stopAudioAndMic]);
 
-  const startRecognitionLoop = useCallback(() => {
+  const submitGuestTurnRef = useRef<(message: string) => Promise<void>>(async () => {});
+
+  const startListening = useCallback(() => {
     if (phaseRef.current !== 'active' || isSpeakingRef.current || isThinkingRef.current) return;
     if (typeof window === 'undefined') return;
     const SpeechRec =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRec) return;
-
-    if (!recognitionRef.current) {
-      const rec = new SpeechRec();
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.lang = 'en-US';
-
-      rec.onresult = (event: any) => {
-        if (phaseRef.current !== 'active' || isSpeakingRef.current || isThinkingRef.current) return;
-
-        let finalChunk = '';
-        let interimChunk = '';
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const transcript = String(event.results[i][0]?.transcript || '');
-          if (event.results[i].isFinal) {
-            finalChunk += transcript + ' ';
-          } else {
-            interimChunk += transcript;
-          }
-        }
-
-        if (finalChunk) {
-          committedRef.current = [committedRef.current, finalChunk.trim()]
-            .filter(Boolean)
-            .join(' ')
-            .trim();
-        }
-
-        const full = [committedRef.current, interimChunk.trim()]
-          .filter(Boolean)
-          .join(' ')
-          .trim();
-
-        latestTextRef.current = full;
-        setLiveGuestText(full);
-
-        if (silenceTimerRef.current) window.clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = window.setTimeout(() => {
-          const utterance = (committedRef.current || latestTextRef.current).trim();
-          committedRef.current = '';
-          latestTextRef.current = '';
-          setLiveGuestText('');
-          try {
-            rec.abort();
-          } catch {
-            // Ignore
-          }
-          setIsListening(false);
-
-          if (utterance && phaseRef.current === 'active') {
-            void submitGuestTurn(utterance);
-          } else if (phaseRef.current === 'active') {
-            startRecognitionLoop();
-          }
-        }, 1800);
-      };
-
-      rec.onend = () => {
-        if (phaseRef.current === 'active' && !isSpeakingRef.current && !isThinkingRef.current) {
-          window.setTimeout(() => {
-            if (phaseRef.current === 'active' && !isSpeakingRef.current && !isThinkingRef.current) {
-              try {
-                rec.start();
-                setIsListening(true);
-              } catch {
-                // Ignore
-              }
-            }
-          }, 100);
-        } else {
-          setIsListening(false);
-        }
-      };
-
-      rec.onerror = () => {
-        setIsListening(false);
-      };
-
-      recognitionRef.current = rec;
+    if (!SpeechRec) {
+      setSpeechSupported(false);
+      return;
     }
 
-    committedRef.current = '';
-    latestTextRef.current = '';
+    // Abort any stale session before starting a fresh single-utterance turn
+    try {
+      recognitionRef.current?.abort();
+    } catch {
+      // Ignore
+    }
+
+    const rec = new SpeechRec();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = navigator.language || 'en-US';
+    finalizedThisTurnRef.current = false;
+
+    rec.onresult = (event: any) => {
+      if (phaseRef.current !== 'active' || isSpeakingRef.current || isThinkingRef.current) return;
+
+      let finalTranscript = '';
+      let interimTranscript = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = String(event.results[i][0]?.transcript || '');
+        if (event.results[i].isFinal) {
+          finalTranscript += transcript + ' ';
+        } else {
+          interimTranscript += transcript;
+        }
+      }
+
+      const display = (finalTranscript || interimTranscript).trim();
+      setLiveGuestText(display);
+
+      if (finalTranscript.trim() && !finalizedThisTurnRef.current) {
+        finalizedThisTurnRef.current = true;
+        try {
+          rec.stop();
+        } catch {
+          // Ignore
+        }
+        setIsListening(false);
+        setLiveGuestText('');
+        void submitGuestTurnRef.current(finalTranscript.trim());
+      }
+    };
+
+    rec.onend = () => {
+      setIsListening(false);
+    };
+
+    rec.onerror = () => {
+      setIsListening(false);
+    };
+
+    recognitionRef.current = rec;
     setLiveGuestText('');
     try {
-      recognitionRef.current.start();
+      rec.start();
       setIsListening(true);
     } catch {
-      // Ignore if already started
+      setIsListening(false);
     }
+  }, []);
+
+  const stopListening = useCallback(() => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      try {
+        recognitionRef.current?.abort();
+      } catch {
+        // Ignore
+      }
+    }
+    setIsListening(false);
   }, []);
 
   const speakLine = useCallback(
@@ -177,71 +172,72 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
       const clean = text.replace(/[*#_`~]/g, '').trim();
       setZenLine(clean);
 
-      if (typeof window === 'undefined' || !('speechSynthesis' in window) || !clean) {
-        if (endAfterSpeak) {
-          setPhase('ended');
-        } else {
-          startRecognitionLoop();
-        }
-        return;
-      }
-
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(clean);
-      const voices = window.speechSynthesis.getVoices();
-      const preferred =
-        voices.find((v) => /Ryan.*Natural|Guy.*Natural|Prabhat.*Natural/i.test(v.name)) ||
-        voices.find((v) => /Google UK English Male/i.test(v.name)) ||
-        voices.find((v) => v.lang.startsWith('en'));
-      if (preferred) utterance.voice = preferred;
-      utterance.rate = 1.03;
-      utterance.pitch = 0.92;
-
-      utterance.onstart = () => {
-        setIsSpeaking(true);
-        try {
-          recognitionRef.current?.abort();
-        } catch {
-          // Ignore
-        }
-        setIsListening(false);
-      };
-
-      utterance.onend = utterance.onerror = () => {
-        setIsSpeaking(false);
-        if (endAfterSpeak || phaseRef.current === 'ended') {
-          setPhase('ended');
-        } else if (phaseRef.current === 'active') {
-          startRecognitionLoop();
-        }
-      };
-
-      window.speechSynthesis.speak(utterance);
+      speakWithZenVoice(clean, {
+        onStart: () => {
+          setIsSpeaking(true);
+          try {
+            recognitionRef.current?.abort();
+          } catch {
+            // Ignore
+          }
+          setIsListening(false);
+        },
+        onEnd: () => {
+          setIsSpeaking(false);
+          if (endAfterSpeak || phaseRef.current === 'ended') {
+            setPhase('ended');
+          } else if (phaseRef.current === 'active') {
+            startListening();
+          }
+        },
+      });
     },
-    [startRecognitionLoop],
+    [startListening],
   );
 
-  async function submitGuestTurn(message: string) {
-    if (phaseRef.current !== 'active' || isThinkingRef.current) return;
-    setIsThinking(true);
-    try {
-      const res = await sendGuestCallTurn(roomId, { message });
-      setIsThinking(false);
-      if (res.ended) {
-        speakLine(res.reply, true);
-      } else {
-        speakLine(res.reply, false);
+  const submitGuestTurn = useCallback(
+    async (message: string) => {
+      const cleanMsg = message.trim();
+      if (!cleanMsg || phaseRef.current !== 'active' || isThinkingRef.current) return;
+      setIsThinking(true);
+      try {
+        const res = await sendGuestCallTurn(roomId, { message: cleanMsg });
+        setIsThinking(false);
+        if (res.ended) {
+          speakLine(res.reply, true);
+        } else {
+          speakLine(res.reply, false);
+        }
+      } catch (err) {
+        setIsThinking(false);
+        setErrorText(err instanceof Error ? err.message : 'Connection error.');
+        setPhase('error');
+        stopAudioAndMic();
       }
-    } catch (err) {
-      setIsThinking(false);
-      setErrorText(err instanceof Error ? err.message : 'Connection error.');
-      setPhase('error');
-      stopAudioAndMic();
-    }
-  }
+    },
+    [roomId, speakLine, stopAudioAndMic],
+  );
 
-  function handleAnswerCall() {
+  submitGuestTurnRef.current = submitGuestTurn;
+
+  async function handleAnswerCall() {
     if (!roomMeta) return;
+
+    // Trigger voice hydration inside the click gesture for mobile/desktop browsers
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+    }
+
+    // Unlock microphone permission cleanly on user gesture
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Guest can still use text fallback if mic permission is denied
+      }
+    }
+
     setPhase('active');
     phaseRef.current = 'active';
     speakLine(roomMeta.initialGreeting, false);
@@ -252,6 +248,24 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
     phaseRef.current = 'ended';
     stopAudioAndMic();
     await sendGuestCallTurn(roomId, { endCall: true }).catch(() => {});
+  }
+
+  function handleManualMicToggle() {
+    if (isSpeaking || isThinking) return;
+    if (isListening) {
+      stopListening();
+    } else {
+      startListening();
+    }
+  }
+
+  function handleTextSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = textInput.trim();
+    if (!trimmed || isThinking || isSpeaking) return;
+    setTextInput('');
+    stopListening();
+    void submitGuestTurn(trimmed);
   }
 
   return (
@@ -291,7 +305,7 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
           clapLevel={isListening ? 0.35 : 0}
         />
 
-        <div className="mt-6 w-full max-w-xl min-h-[4rem] flex flex-col items-center justify-center gap-2">
+        <div className="mt-6 w-full max-w-xl min-h-[4.5rem] flex flex-col items-center justify-center gap-2">
           {phase === 'loading' && (
             <p className="font-mono text-xs tracking-widest uppercase text-zinc-500 animate-pulse">
               ESTABLISHING LINK…
@@ -325,10 +339,17 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
               ) : null}
 
               {isListening && (
-                <p className="mt-2 font-mono text-xs text-zinc-400">
-                  {liveGuestText || 'Listening…'}
-                  <span className="zen-cursor ml-0.5 inline-block h-3.5 w-[2px] translate-y-[2px] bg-zinc-200" />
-                </p>
+                <div className="mt-2 flex flex-col items-center gap-1">
+                  <span className="font-mono text-[10px] tracking-[0.24em] uppercase text-zinc-300 animate-pulse">
+                    LISTENING…
+                  </span>
+                  {liveGuestText && (
+                    <p className="font-mono text-xs text-zinc-400">
+                      {liveGuestText}
+                      <span className="zen-cursor ml-0.5 inline-block h-3.5 w-[2px] translate-y-[2px] bg-zinc-200" />
+                    </p>
+                  )}
+                </div>
               )}
             </>
           )}
@@ -351,11 +372,11 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
       </main>
 
       {/* Bottom Controls */}
-      <footer className="flex items-center justify-center px-4 pt-2 pb-8">
+      <footer className="flex flex-col items-center justify-center gap-3 px-4 pt-2 pb-6">
         {phase === 'ready' && (
           <button
             type="button"
-            onClick={handleAnswerCall}
+            onClick={() => void handleAnswerCall()}
             className="inline-flex h-12 items-center gap-2.5 bg-zinc-100 px-8 font-mono text-xs font-semibold tracking-[0.2em] uppercase text-black transition-colors hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300"
           >
             <Phone className="h-4 w-4" aria-hidden="true" />
@@ -364,14 +385,68 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
         )}
 
         {phase === 'active' && (
-          <button
-            type="button"
-            onClick={() => void handleEndCall()}
-            className="inline-flex h-11 items-center gap-2.5 border border-zinc-600 bg-zinc-950 px-7 font-mono text-xs font-semibold tracking-[0.2em] uppercase text-zinc-100 transition-colors hover:border-zinc-300 hover:bg-zinc-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300"
-          >
-            <PhoneOff className="h-4 w-4" aria-hidden="true" />
-            <span>END CALL</span>
-          </button>
+          <div className="flex w-full max-w-md flex-col items-center gap-3">
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {speechSupported && (
+                <button
+                  type="button"
+                  disabled={isSpeaking || isThinking}
+                  onClick={handleManualMicToggle}
+                  className={`inline-flex h-11 items-center gap-2 border px-5 font-mono text-xs font-semibold tracking-[0.15em] uppercase transition-colors disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300 ${
+                    isListening
+                      ? 'border-zinc-200 bg-zinc-100 text-black'
+                      : 'border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {isListening ? (
+                    <>
+                      <MicOff className="h-4 w-4" aria-hidden="true" />
+                      <span>STOP MIC</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="h-4 w-4" aria-hidden="true" />
+                      <span>TAP TO SPEAK</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleEndCall()}
+                className="inline-flex h-11 items-center gap-2 border border-zinc-700 bg-black px-5 font-mono text-xs font-semibold tracking-[0.15em] uppercase text-zinc-300 transition-colors hover:border-zinc-400 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300"
+              >
+                <PhoneOff className="h-4 w-4" aria-hidden="true" />
+                <span>END CALL</span>
+              </button>
+            </div>
+
+            {/* Compact text fallback for noisy environments or unsupported browsers */}
+            <form onSubmit={handleTextSubmit} className="flex w-full items-center gap-2">
+              <input
+                type="text"
+                value={textInput}
+                onChange={(e) => setTextInput(e.target.value)}
+                disabled={isThinking || isSpeaking}
+                placeholder={
+                  speechSupported
+                    ? 'Or type a reply…'
+                    : 'Type your reply (voice input unsupported in this browser)…'
+                }
+                aria-label="Text reply fallback"
+                className="h-9 flex-1 border border-zinc-800 bg-zinc-950 px-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={!textInput.trim() || isThinking || isSpeaking}
+                aria-label="Send reply"
+                className="inline-flex h-9 items-center justify-center border border-zinc-800 bg-zinc-950 px-3 text-zinc-300 transition-colors hover:border-zinc-500 hover:text-white disabled:opacity-35"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </form>
+          </div>
         )}
       </footer>
     </div>
