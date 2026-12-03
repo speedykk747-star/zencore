@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Database, Terminal } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { CommandConsole } from './components/CommandConsole';
 import { DataDrawer } from './components/DataDrawer';
@@ -11,40 +10,80 @@ import {
   fetchAuthStatus,
   fetchState,
   logoutSession,
+  resetSystemPromptApi,
+  saveSystemPromptApi,
   sendAgentMessage,
   setupInitialPasscode,
   toggleTaskStatusApi,
-  triggerCronBriefing,
+  triggerHudBriefing,
 } from './services/apiClient';
 import { ZenVoiceEngine } from './services/voiceEngine';
 import type {
   AuthStatusResponse,
   ChatMessage,
+  FrontendSettings,
   StateSnapshot,
   TaskStatus,
-} from './types/jarvis';
+  ViewMode,
+} from './types/zen';
 
-function createInitialGreeting(): ChatMessage {
-  return {
-    id: 'msg_boot_01',
-    role: 'assistant',
-    source: 'system',
-    timestamp: new Date().toISOString(),
-    content:
-      'ZEN Core online, K. Enable Wake "Zen" below for hands-free commands, or press Alt + Z anytime to speak directly.',
-  };
+const SESSION_TOKEN_KEY = 'zen_session_token';
+const SETTINGS_STORAGE_KEY = 'zen_frontend_settings';
+
+const DEFAULT_SETTINGS: FrontendSettings = {
+  voiceName: '',
+  speechRate: 1.03,
+  speechPitch: 0.92,
+  autoSpeak: true,
+  wordRevealSpeedMs: 45,
+  defaultViewMode: 'hud',
+};
+
+function loadStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function loadStoredSettings(): FrontendSettings {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+    return {
+      voiceName: typeof parsed.voiceName === 'string' ? parsed.voiceName : DEFAULT_SETTINGS.voiceName,
+      speechRate: typeof parsed.speechRate === 'number' ? parsed.speechRate : DEFAULT_SETTINGS.speechRate,
+      speechPitch: typeof parsed.speechPitch === 'number' ? parsed.speechPitch : DEFAULT_SETTINGS.speechPitch,
+      autoSpeak: typeof parsed.autoSpeak === 'boolean' ? parsed.autoSpeak : DEFAULT_SETTINGS.autoSpeak,
+      wordRevealSpeedMs:
+        typeof parsed.wordRevealSpeedMs === 'number'
+          ? parsed.wordRevealSpeedMs
+          : DEFAULT_SETTINGS.wordRevealSpeedMs,
+      defaultViewMode:
+        parsed.defaultViewMode === 'conversation' ? 'conversation' : 'hud',
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
 }
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [isLoadingStatus, setIsLoadingStatus] = useState(true);
 
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
-  const [sessionPasscode, setSessionPasscode] = useState<string | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(() => loadStoredToken());
+  const [settings, setSettings] = useState<FrontendSettings>(() => loadStoredSettings());
+  const [viewMode, setViewMode] = useState<ViewMode>(() => loadStoredSettings().defaultViewMode);
+  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
-  const [messages, setMessages] = useState<ChatMessage[]>(() => [createInitialGreeting()]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isSending, setIsSending] = useState(false);
   const [isBriefingLoading, setIsBriefingLoading] = useState(false);
+
+  const [activeModelLabel, setActiveModelLabel] = useState<string | null>(null);
+  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
 
   const [stateSnapshot, setStateSnapshot] = useState<StateSnapshot | null>(null);
   const [isLoadingState, setIsLoadingState] = useState(false);
@@ -52,11 +91,20 @@ export default function App() {
   const [highlightedIds, setHighlightedIds] = useState<Set<string>>(new Set());
 
   const [isVoiceMuted, setIsVoiceMuted] = useState(false);
-  const [voiceState, setVoiceState] = useState({
+  const [voiceState, setVoiceState] = useState<{
+    isListening: boolean;
+    isWakeArmed: boolean;
+    isAwakeCapturing: boolean;
+    isSpeaking: boolean;
+    clapLevel?: number;
+    clapCount?: number;
+  }>({
     isListening: false,
     isWakeArmed: false,
     isAwakeCapturing: false,
     isSpeaking: false,
+    clapLevel: 0,
+    clapCount: 0,
   });
   const [liveTranscript, setLiveTranscript] = useState('');
 
@@ -64,8 +112,8 @@ export default function App() {
   const latestSendRef = useRef<(text: string) => Promise<void>>(async () => {});
   const isMutedRef = useRef(isVoiceMuted);
   isMutedRef.current = isVoiceMuted;
-
-  const [mobilePane, setMobilePane] = useState<'console' | 'inspector'>('console');
+  const autoSpeakRef = useRef(settings.autoSpeak);
+  autoSpeakRef.current = settings.autoSpeak;
 
   const loadAuthStatus = useCallback(async () => {
     setIsLoadingStatus(true);
@@ -91,6 +139,11 @@ export default function App() {
       },
       onStateChange: (next) => setVoiceState(next),
     });
+    engine.updateVoiceSettings({
+      voiceName: settings.voiceName,
+      rate: settings.speechRate,
+      pitch: settings.speechPitch,
+    });
     voiceEngineRef.current = engine;
 
     return () => {
@@ -98,6 +151,19 @@ export default function App() {
       engine.stopSpeaking();
     };
   }, []);
+
+  useEffect(() => {
+    voiceEngineRef.current?.updateVoiceSettings({
+      voiceName: settings.voiceName,
+      rate: settings.speechRate,
+      pitch: settings.speechPitch,
+    });
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [settings]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -135,10 +201,15 @@ export default function App() {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to sync /api/state.';
+        const status = (err as Error & { status?: number })?.status;
         setStateError(msg);
-        if (msg.toLowerCase().includes('unauthorized')) {
+        if (status === 401 || msg.toLowerCase().includes('unauthorized')) {
+          try {
+            window.localStorage.removeItem(SESSION_TOKEN_KEY);
+          } catch {
+            // Ignore
+          }
           setSessionToken(null);
-          setSessionPasscode(null);
         }
       } finally {
         setIsLoadingState(false);
@@ -147,20 +218,34 @@ export default function App() {
     [sessionToken, highlightNewRecords],
   );
 
+  // Hydrate authenticated session state on initial mount without flashing AuthGate
+  useEffect(() => {
+    if (sessionToken) {
+      void refreshState(sessionToken);
+    }
+  }, []);
+
   async function handleUnlock(passcode: string) {
     const auth = await authenticatePasscode(passcode);
+    try {
+      window.localStorage.setItem(SESSION_TOKEN_KEY, auth.token);
+    } catch {
+      // Ignore
+    }
     setSessionToken(auth.token);
-    setSessionPasscode(passcode);
-    setMessages([createInitialGreeting()]);
-    voiceEngineRef.current?.speak('ZEN Core online, K.', isMutedRef.current);
+    setMessages([]);
     await refreshState(auth.token);
   }
 
   async function handleSetupPasscode(passcode: string) {
     const auth = await setupInitialPasscode(passcode);
+    try {
+      window.localStorage.setItem(SESSION_TOKEN_KEY, auth.token);
+    } catch {
+      // Ignore
+    }
     setSessionToken(auth.token);
-    setSessionPasscode(passcode);
-    setMessages([createInitialGreeting()]);
+    setMessages([]);
     await loadAuthStatus();
     await refreshState(auth.token);
   }
@@ -168,14 +253,20 @@ export default function App() {
   async function handleLock() {
     voiceEngineRef.current?.armWakeMode(false);
     voiceEngineRef.current?.stopSpeaking();
-    if (sessionToken) {
-      await logoutSession(sessionToken);
+    const tokenToRevoke = sessionToken;
+    try {
+      window.localStorage.removeItem(SESSION_TOKEN_KEY);
+    } catch {
+      // Ignore
     }
     setSessionToken(null);
-    setSessionPasscode(null);
     setStateSnapshot(null);
     setStateError(null);
-    setMessages([createInitialGreeting()]);
+    setIsDrawerOpen(false);
+    setMessages([]);
+    if (tokenToRevoke) {
+      await logoutSession(tokenToRevoke);
+    }
     await loadAuthStatus();
   }
 
@@ -205,20 +296,34 @@ export default function App() {
           historyPayload,
         )) as Awaited<ReturnType<typeof sendAgentMessage>> & { state?: StateSnapshot | null };
 
+        const logs = response.tool_logs ?? response.toolLogs ?? [];
+        const routerLog = logs.find((l) => l.tool === 'brain_router');
+        if (routerLog) {
+          const provider = String(routerLog.result?.provider ?? '').toUpperCase();
+          const model = String(routerLog.result?.model ?? '');
+          const latency = routerLog.durationMs ?? routerLog.duration_ms;
+          if (model) setActiveModelLabel(`${provider} · ${model}`);
+          if (typeof latency === 'number') setLastLatencyMs(latency);
+        } else if (response.brain) {
+          setActiveModelLabel(response.brain);
+        }
+
         const assistantMsg: ChatMessage = {
           id: `msg_a_${Date.now()}`,
           role: 'assistant',
           source: 'agent',
           content: response.reply,
-          timestamp: response.timestamp,
-          tool_logs: response.tool_logs,
+          timestamp: response.timestamp ?? new Date().toISOString(),
+          tool_logs: logs,
+          brain: response.brain,
         };
         setMessages((prev) => [...prev, assistantMsg]);
 
-        voiceEngineRef.current?.speak(response.reply, isMutedRef.current);
+        const shouldMute = isMutedRef.current || !autoSpeakRef.current;
+        voiceEngineRef.current?.speak(response.reply, shouldMute);
 
         const createdIds: string[] = [];
-        for (const log of response.tool_logs) {
+        for (const log of logs) {
           if (log.status !== 'ok') continue;
           const taskObj = log.result?.task as { id?: string } | undefined;
           const memObj = log.result?.memory as { id?: string } | undefined;
@@ -229,7 +334,7 @@ export default function App() {
         if (response.state) {
           setStateSnapshot(response.state);
           highlightNewRecords(createdIds);
-        } else if (response.tool_logs.length > 0) {
+        } else if (logs.some((l) => l.tool !== 'brain_router')) {
           await refreshState(sessionToken, createdIds);
         }
       } catch (err) {
@@ -254,12 +359,11 @@ export default function App() {
   latestSendRef.current = handleSendMessage;
 
   async function handleTriggerBriefing() {
-    if (!sessionPasscode || isBriefingLoading) return;
+    if (!sessionToken || isBriefingLoading) return;
     setIsBriefingLoading(true);
-    setMobilePane('console');
 
     try {
-      const data = await triggerCronBriefing(sessionPasscode);
+      const data = await triggerHudBriefing(sessionToken);
       const briefingMessage: ChatMessage = {
         id: `msg_cron_${Date.now()}`,
         role: 'assistant',
@@ -269,7 +373,8 @@ export default function App() {
         tool_logs: [data.tool_log],
       };
       setMessages((prev) => [...prev, briefingMessage]);
-      voiceEngineRef.current?.speak(data.briefing.briefingText, isMutedRef.current);
+      const shouldMute = isMutedRef.current || !autoSpeakRef.current;
+      voiceEngineRef.current?.speak(data.briefing.briefingText, shouldMute);
       await refreshState();
     } catch (err) {
       const errMessage: ChatMessage = {
@@ -278,7 +383,7 @@ export default function App() {
         source: 'system',
         timestamp: new Date().toISOString(),
         content: `Briefing trigger failed: ${
-          err instanceof Error ? err.message : 'Unauthorized cron request.'
+          err instanceof Error ? err.message : 'Unauthorized request.'
         }`,
       };
       setMessages((prev) => [...prev, errMessage]);
@@ -305,17 +410,44 @@ export default function App() {
     await refreshState();
   }
 
+  async function handleSaveSystemPrompt(prompt: string) {
+    if (!sessionToken) return;
+    await saveSystemPromptApi(sessionToken, prompt);
+    await refreshState();
+  }
+
+  async function handleResetSystemPrompt() {
+    if (!sessionToken) return;
+    await resetSystemPromptApi(sessionToken);
+    await refreshState();
+  }
+
+  function handleUpdateSettings(patch: Partial<FrontendSettings>) {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }
+
   const isUnlocked = Boolean(sessionToken);
-  const brainLabel = authStatus?.telemetry.brain ?? 'STUBBED';
+  const brainLabel = authStatus?.telemetry.brain ?? 'STANDBY';
   const storageLabel = authStatus?.telemetry.storage ?? 'IN-MEMORY';
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#090D16] text-slate-100">
+    <div className="hud-grid-bg flex h-dvh flex-col overflow-hidden bg-black text-zinc-100">
       <TopTelemetryBar
         brainLabel={brainLabel}
+        activeModelLabel={activeModelLabel}
+        lastLatencyMs={lastLatencyMs}
         storageLabel={storageLabel}
         isUnlocked={isUnlocked}
         isBriefingLoading={isBriefingLoading}
+        clapLevel={voiceState.clapLevel ?? 0}
+        clapCount={voiceState.clapCount ?? 0}
+        isWakeArmed={voiceState.isWakeArmed}
+        viewMode={viewMode}
+        isDrawerOpen={isDrawerOpen}
+        pendingCount={stateSnapshot?.stats.pendingTasks ?? 0}
+        memoryCount={stateSnapshot?.stats.totalMemories ?? 0}
+        onToggleViewMode={() => setViewMode((m) => (m === 'hud' ? 'conversation' : 'hud'))}
+        onToggleDrawer={() => setIsDrawerOpen((o) => !o)}
         onTriggerBriefing={() => void handleTriggerBriefing()}
         onLock={() => void handleLock()}
       />
@@ -329,77 +461,40 @@ export default function App() {
         />
       ) : (
         <>
-          {/* Mobile Pane Switcher */}
-          <div className="flex lg:hidden shrink-0 border-b border-slate-800/80 bg-[#0B111E] px-4 py-2 gap-2">
-            <button
-              type="button"
-              onClick={() => setMobilePane('console')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                mobilePane === 'console'
-                  ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/35'
-                  : 'text-slate-400 border border-slate-800'
-              }`}
-            >
-              <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Console</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setMobilePane('inspector')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition-colors ${
-                mobilePane === 'inspector'
-                  ? 'bg-emerald-500/15 text-emerald-200 border border-emerald-500/35'
-                  : 'text-slate-400 border border-slate-800'
-              }`}
-            >
-              <Database className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>
-                State ({stateSnapshot?.stats.pendingTasks ?? 0}/{stateSnapshot?.stats.totalMemories ?? 0})
-              </span>
-            </button>
-          </div>
+          <CommandConsole
+            messages={messages}
+            isSending={isSending}
+            onSendMessage={handleSendMessage}
+            voiceState={voiceState}
+            liveTranscript={liveTranscript}
+            isVoiceMuted={isVoiceMuted}
+            viewMode={viewMode}
+            wordRevealSpeedMs={settings.wordRevealSpeedMs}
+            onTriggerListen={() => voiceEngineRef.current?.triggerImmediateListen()}
+            onToggleWakeMode={() => voiceEngineRef.current?.armWakeMode(!voiceState.isWakeArmed)}
+            onToggleMute={() => {
+              const next = !isVoiceMuted;
+              setIsVoiceMuted(next);
+              if (next) voiceEngineRef.current?.stopSpeaking();
+            }}
+          />
 
-          {/* Responsive Main HUD Grid */}
-          <div className="mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 flex-col lg:flex-row overflow-hidden">
-            <div
-              className={`min-h-0 flex-1 flex-col ${
-                mobilePane === 'console' ? 'flex' : 'hidden lg:flex'
-              }`}
-            >
-              <CommandConsole
-                messages={messages}
-                isSending={isSending}
-                onSendMessage={handleSendMessage}
-                voiceState={voiceState}
-                liveTranscript={liveTranscript}
-                isVoiceMuted={isVoiceMuted}
-                onTriggerListen={() => voiceEngineRef.current?.triggerImmediateListen()}
-                onToggleWakeMode={() => voiceEngineRef.current?.armWakeMode(!voiceState.isWakeArmed)}
-                onToggleMute={() => {
-                  const next = !isVoiceMuted;
-                  setIsVoiceMuted(next);
-                  if (next) voiceEngineRef.current?.stopSpeaking();
-                }}
-              />
-            </div>
-
-            <div
-              className={`min-h-0 flex-1 lg:flex-none flex-col ${
-                mobilePane === 'inspector' ? 'flex' : 'hidden lg:flex'
-              }`}
-            >
-              <DataDrawer
-                state={stateSnapshot}
-                isLoading={isLoadingState}
-                error={stateError}
-                highlightedIds={highlightedIds}
-                onRefresh={() => void refreshState()}
-                onToggleTask={handleToggleTask}
-                onDeleteTask={handleDeleteTask}
-                onDeleteMemory={handleDeleteMemory}
-              />
-            </div>
-          </div>
+          <DataDrawer
+            isOpen={isDrawerOpen}
+            onClose={() => setIsDrawerOpen(false)}
+            state={stateSnapshot}
+            isLoading={isLoadingState}
+            error={stateError}
+            highlightedIds={highlightedIds}
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            onSaveSystemPrompt={handleSaveSystemPrompt}
+            onResetSystemPrompt={handleResetSystemPrompt}
+            onRefresh={() => void refreshState()}
+            onToggleTask={handleToggleTask}
+            onDeleteTask={handleDeleteTask}
+            onDeleteMemory={handleDeleteMemory}
+          />
         </>
       )}
     </div>

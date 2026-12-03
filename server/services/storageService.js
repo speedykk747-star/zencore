@@ -22,10 +22,18 @@ const CORE_PERSONA_MEMORY = {
   locked: true,
 };
 
+export const DEFAULT_SYSTEM_PROMPT =
+  'You are ZEN, a sharp, ultra-fast, loyal personal AI assistant built for K.';
+
+const SYSTEM_PROMPT_RECORD_ID = 'sys_custom_prompt';
+const CLAIMED_PASSCODE_RECORD_ID = 'sys_claimed_passcode';
+const INTERNAL_SYSTEM_IDS = new Set([SYSTEM_PROMPT_RECORD_ID, CLAIMED_PASSCODE_RECORD_ID]);
+
 const memoryStore = {
   tasks: [],
   memories: [CORE_PERSONA_MEMORY],
   claimedPasscodeHash: null,
+  customSystemPrompt: null,
 };
 
 export function getStorageMode() {
@@ -138,7 +146,7 @@ export async function getMemories() {
         return [CORE_PERSONA_MEMORY];
       }
 
-      const rows = data ?? [];
+      const rows = (data ?? []).filter((m) => !INTERNAL_SYSTEM_IDS.has(m.id));
       const hasCore = rows.some((m) => m.id === CORE_PERSONA_MEMORY.id);
 
       if (!hasCore) {
@@ -220,14 +228,96 @@ export async function deleteMemory(memoryId) {
   return true;
 }
 
+export async function getSystemPrompt() {
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('memories')
+        .select('fact')
+        .eq('id', SYSTEM_PROMPT_RECORD_ID)
+        .maybeSingle();
+      if (!error && data && typeof data.fact === 'string' && data.fact.trim()) {
+        return {
+          prompt: data.fact.trim(),
+          isCustom: true,
+          defaultPrompt: DEFAULT_SYSTEM_PROMPT,
+        };
+      }
+    } catch (err) {
+      console.error('Supabase getSystemPrompt error:', err);
+    }
+  }
+
+  if (memoryStore.customSystemPrompt) {
+    return {
+      prompt: memoryStore.customSystemPrompt,
+      isCustom: true,
+      defaultPrompt: DEFAULT_SYSTEM_PROMPT,
+    };
+  }
+
+  return {
+    prompt: DEFAULT_SYSTEM_PROMPT,
+    isCustom: false,
+    defaultPrompt: DEFAULT_SYSTEM_PROMPT,
+  };
+}
+
+export async function setSystemPrompt(promptText) {
+  const clean = String(promptText ?? '').trim().slice(0, 4000);
+  if (!clean || clean === DEFAULT_SYSTEM_PROMPT) {
+    return resetSystemPrompt();
+  }
+
+  if (supabase) {
+    const { error } = await supabase.from('memories').upsert({
+      id: SYSTEM_PROMPT_RECORD_ID,
+      category: 'system',
+      fact: clean,
+    });
+    if (error) throw new Error(`Supabase setSystemPrompt failed: ${error.message}`);
+  }
+
+  memoryStore.customSystemPrompt = clean;
+  return {
+    prompt: clean,
+    isCustom: true,
+    defaultPrompt: DEFAULT_SYSTEM_PROMPT,
+  };
+}
+
+export async function resetSystemPrompt() {
+  if (supabase) {
+    const { error } = await supabase
+      .from('memories')
+      .delete()
+      .eq('id', SYSTEM_PROMPT_RECORD_ID);
+    if (error) throw new Error(`Supabase resetSystemPrompt failed: ${error.message}`);
+  }
+
+  memoryStore.customSystemPrompt = null;
+  return {
+    prompt: DEFAULT_SYSTEM_PROMPT,
+    isCustom: false,
+    defaultPrompt: DEFAULT_SYSTEM_PROMPT,
+  };
+}
+
 export async function getState() {
-  const [tasks, memories] = await Promise.all([getTasks(), getMemories()]);
+  const [tasks, memories, systemPromptInfo] = await Promise.all([
+    getTasks(),
+    getMemories(),
+    getSystemPrompt(),
+  ]);
   const pendingTasks = tasks.filter((t) => t.status !== 'completed');
   const highPriorityPending = pendingTasks.filter((t) => t.priority === 'high');
 
   return {
     tasks,
     memories,
+    systemPrompt: systemPromptInfo.prompt,
+    isCustomSystemPrompt: systemPromptInfo.isCustom,
+    defaultSystemPrompt: systemPromptInfo.defaultPrompt,
     stats: {
       totalTasks: tasks.length,
       pendingTasks: pendingTasks.length,
@@ -249,6 +339,44 @@ export function getClaimedPasscodeHash() {
 
 export function setClaimedPasscodeHash(hashRecord) {
   if (memoryStore.claimedPasscodeHash) return false;
+  memoryStore.claimedPasscodeHash = hashRecord;
+  return true;
+}
+
+export async function loadClaimedPasscodeHash() {
+  if (memoryStore.claimedPasscodeHash) return memoryStore.claimedPasscodeHash;
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('memories')
+        .select('fact')
+        .eq('id', CLAIMED_PASSCODE_RECORD_ID)
+        .maybeSingle();
+      if (!error && data && data.fact) {
+        const parsed = JSON.parse(data.fact);
+        if (parsed?.salt && parsed?.derived) {
+          memoryStore.claimedPasscodeHash = parsed;
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore parse/query errors
+    }
+  }
+  return null;
+}
+
+export async function saveClaimedPasscodeHash(hashRecord) {
+  const existing = await loadClaimedPasscodeHash();
+  if (existing) return false;
+  if (supabase) {
+    const { error } = await supabase.from('memories').upsert({
+      id: CLAIMED_PASSCODE_RECORD_ID,
+      category: 'system',
+      fact: JSON.stringify(hashRecord),
+    });
+    if (error) throw new Error(`Supabase saveClaimedPasscodeHash failed: ${error.message}`);
+  }
   memoryStore.claimedPasscodeHash = hashRecord;
   return true;
 }

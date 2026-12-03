@@ -1,127 +1,201 @@
-import { Lock, Play, ShieldCheck, ShieldOff } from 'lucide-react';
+import { Lock, MessageSquare, PanelRight, Play, Radar } from 'lucide-react';
+import type { ViewMode } from '../types/zen';
 
 interface TopTelemetryBarProps {
   brainLabel: string;
+  activeModelLabel?: string | null;
+  lastLatencyMs?: number | null;
   storageLabel: string;
   isUnlocked: boolean;
   isBriefingLoading: boolean;
+  clapLevel: number;
+  clapCount: number;
+  isWakeArmed: boolean;
+  viewMode: ViewMode;
+  isDrawerOpen: boolean;
+  pendingCount: number;
+  memoryCount: number;
+  onToggleViewMode: () => void;
+  onToggleDrawer: () => void;
   onTriggerBriefing: () => void;
   onLock: () => void;
 }
 
+const METER_SEGMENTS = 10;
+
 export function TopTelemetryBar({
   brainLabel,
+  activeModelLabel,
+  lastLatencyMs,
   storageLabel,
   isUnlocked,
   isBriefingLoading,
+  clapLevel,
+  clapCount,
+  isWakeArmed,
+  viewMode,
+  isDrawerOpen,
+  pendingCount,
+  memoryCount,
+  onToggleViewMode,
+  onToggleDrawer,
   onTriggerBriefing,
   onLock,
 }: TopTelemetryBarProps) {
+  const activeSegments = isWakeArmed ? Math.round(Math.min(1, Math.max(0, clapLevel)) * METER_SEGMENTS) : 0;
+  const routerDisplay = activeModelLabel || brainLabel;
+
   return (
-    <header className="shrink-0 border-b border-slate-800/80 bg-[#0B111E]/95 backdrop-blur-sm">
-      <div className="mx-auto flex h-14 max-w-[1600px] items-center justify-between gap-4 px-4 sm:px-6">
-        {/* Brand Wordmark */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <svg
-            width="22"
-            height="22"
-            viewBox="0 0 24 24"
-            fill="none"
-            aria-hidden="true"
-            className="text-cyan-400 shrink-0"
+    <header className="relative z-20 shrink-0 px-4 pt-3 pb-2 sm:px-6">
+      <div className="flex items-start justify-between gap-4">
+        {/* TOP-LEFT: Brand + Live Double-Clap Detector Meter (No pills) */}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-2.5">
+            <span className="font-display text-sm font-semibold tracking-[0.22em] text-zinc-100 uppercase">
+              ZEN
+            </span>
+            <span className="text-zinc-700 font-mono text-xs">//</span>
+            <span className="font-mono text-[10px] tracking-[0.18em] text-zinc-500 uppercase">
+              CORE
+            </span>
+          </div>
+
+          {isUnlocked && (
+            <div
+              aria-label="Double-clap detector meter"
+              className="flex items-center gap-2.5 font-mono text-[10px] tracking-wider text-zinc-500"
+            >
+              <span className="uppercase text-zinc-500">CLAP</span>
+
+              {/* Hairline 10-segment level meter */}
+              <div className="flex items-center gap-[2px]" aria-hidden="true">
+                {Array.from({ length: METER_SEGMENTS }).map((_, idx) => {
+                  const lit = idx < activeSegments;
+                  return (
+                    <span
+                      key={idx}
+                      className={`h-2.5 w-[3px] transition-colors duration-75 ${
+                        lit ? 'bg-zinc-200' : 'bg-zinc-800'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+
+              {/* 2-step double-clap progress indicator */}
+              <div className="flex items-center gap-1" title={`Clap progress: ${clapCount}/2`}>
+                <span
+                  className={`h-1.5 w-3 border transition-colors ${
+                    clapCount >= 1
+                      ? 'border-zinc-200 bg-zinc-200'
+                      : 'border-zinc-700 bg-transparent'
+                  }`}
+                />
+                <span
+                  className={`h-1.5 w-3 border transition-colors ${
+                    clapCount >= 2
+                      ? 'border-zinc-100 bg-zinc-100'
+                      : 'border-zinc-700 bg-transparent'
+                  }`}
+                />
+                <span className="ml-0.5 tabular-nums text-zinc-400">{clapCount}/2</span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* TOP-RIGHT: Minimal Router Telemetry + Hairline Controls (No pills) */}
+        <div className="flex flex-col items-end gap-1.5">
+          {/* Minimal Telemetry Line */}
+          <div
+            aria-label="System Telemetry"
+            className="hidden sm:flex items-center gap-2.5 font-mono text-[10px] tracking-wider tabular-nums text-zinc-500"
           >
-            <circle cx="12" cy="12" r="9.5" stroke="currentColor" strokeWidth="1.4" strokeOpacity="0.4" />
-            <circle cx="12" cy="12" r="5" stroke="currentColor" strokeWidth="1.6" />
-            <circle cx="12" cy="12" r="1.5" fill="currentColor" />
-            <path d="M12 2V5M12 19V22M2 12H5M19 12H22" stroke="currentColor" strokeWidth="1.4" />
-          </svg>
-          <span className="font-display text-base font-semibold tracking-tight text-slate-100 whitespace-nowrap">
-            JARVIS Core
-          </span>
-        </div>
-
-        {/* Monospace Telemetry Readout */}
-        <div
-          aria-label="System Telemetry"
-          className="hidden md:flex items-center gap-4 font-mono text-[11px] tracking-wider tabular-nums text-slate-400"
-        >
-          <div className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className="text-slate-500">BRAIN:</span>
-            <span className="font-medium text-cyan-300">{brainLabel}</span>
-          </div>
-          <span className="text-slate-700" aria-hidden="true">/</span>
-          <div className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className="text-slate-500">STORAGE:</span>
-            <span className="font-medium text-slate-200">{storageLabel}</span>
-          </div>
-          <span className="text-slate-700" aria-hidden="true">/</span>
-          <div className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className="text-slate-500">AUTH:</span>
-            {isUnlocked ? (
-              <span className="inline-flex items-center gap-1 font-medium text-emerald-400">
-                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                UNLOCKED
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 font-medium text-amber-400">
-                <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
-                LOCKED
-              </span>
+            <span className="truncate max-w-[220px]">
+              MDL <strong className="font-medium text-zinc-300">{routerDisplay}</strong>
+            </span>
+            {typeof lastLatencyMs === 'number' && (
+              <>
+                <span className="text-zinc-800">/</span>
+                <span>
+                  LAT <strong className="font-medium text-zinc-300">{lastLatencyMs}ms</strong>
+                </span>
+              </>
             )}
+            <span className="text-zinc-800">/</span>
+            <span>
+              DB <strong className="font-medium text-zinc-400">{storageLabel}</strong>
+            </span>
           </div>
-        </div>
 
-        {/* Actions */}
-        <div className="flex items-center gap-2.5 shrink-0">
+          {/* Hairline Action Strip */}
           {isUnlocked ? (
-            <>
+            <div className="flex items-center gap-1.5 font-mono text-[10px] tracking-wider uppercase">
+              <button
+                type="button"
+                onClick={onToggleViewMode}
+                title={viewMode === 'hud' ? 'Switch to Conversation Mode' : 'Switch to Clean HUD Mode'}
+                className="inline-flex h-7 items-center gap-1.5 border border-zinc-800 bg-black px-2.5 text-zinc-300 transition-colors hover:border-zinc-500 hover:text-white focus-visible:outline-1 focus-visible:outline-zinc-400"
+              >
+                {viewMode === 'hud' ? (
+                  <>
+                    <MessageSquare className="h-3 w-3 text-zinc-400" aria-hidden="true" />
+                    <span>CONVERSATION</span>
+                  </>
+                ) : (
+                  <>
+                    <Radar className="h-3 w-3 text-zinc-400" aria-hidden="true" />
+                    <span>HUD</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleDrawer}
+                aria-expanded={isDrawerOpen}
+                title="Open Memories, Tasks & Settings"
+                className={`inline-flex h-7 items-center gap-1.5 border px-2.5 transition-colors focus-visible:outline-1 focus-visible:outline-zinc-400 ${
+                  isDrawerOpen
+                    ? 'border-zinc-400 bg-zinc-900 text-white'
+                    : 'border-zinc-800 bg-black text-zinc-300 hover:border-zinc-500 hover:text-white'
+                }`}
+              >
+                <PanelRight className="h-3 w-3 text-zinc-400" aria-hidden="true" />
+                <span>PANEL</span>
+                <span className="text-zinc-500 tabular-nums">
+                  {pendingCount}/{memoryCount}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={onTriggerBriefing}
                 disabled={isBriefingLoading}
-                className="inline-flex h-9 items-center gap-2 rounded-md border border-cyan-500/40 bg-cyan-500/12 px-3.5 text-xs font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Trigger status briefing"
+                className="hidden md:inline-flex h-7 items-center gap-1.5 border border-zinc-800 bg-black px-2.5 text-zinc-400 transition-colors hover:border-zinc-500 hover:text-white disabled:opacity-40 focus-visible:outline-1 focus-visible:outline-zinc-400"
               >
-                <Play
-                  className={`h-3.5 w-3.5 ${isBriefingLoading ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>{isBriefingLoading ? 'Running…' : 'Trigger Briefing'}</span>
+                <Play className={`h-2.5 w-2.5 ${isBriefingLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{isBriefingLoading ? 'SYNC…' : 'BRIEF'}</span>
               </button>
+
               <button
                 type="button"
                 onClick={onLock}
                 title="Lock session"
                 aria-label="Lock session"
-                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/80 px-3 text-xs font-medium text-slate-300 transition-colors hover:border-slate-600 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400 whitespace-nowrap shrink-0"
+                className="inline-flex h-7 items-center gap-1.5 border border-zinc-800 bg-black px-2.5 text-zinc-400 transition-colors hover:border-zinc-500 hover:text-white focus-visible:outline-1 focus-visible:outline-zinc-400"
               >
-                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Lock</span>
+                <Lock className="h-3 w-3" aria-hidden="true" />
+                <span className="hidden sm:inline">LOCK</span>
               </button>
-            </>
+            </div>
           ) : (
-            <span className="font-mono text-[11px] tracking-wider text-amber-400 md:hidden whitespace-nowrap">
-              AUTH: LOCKED
+            <span className="font-mono text-[10px] tracking-widest text-zinc-500 uppercase">
+              AUTH // LOCKED
             </span>
           )}
         </div>
-      </div>
-
-      {/* Compact mobile telemetry strip */}
-      <div className="flex md:hidden items-center justify-between gap-2 border-t border-slate-800/60 bg-[#090D16]/80 px-4 py-1.5 font-mono text-[10px] tracking-wider text-slate-400 overflow-x-auto">
-        <span className="whitespace-nowrap">
-          BRAIN: <strong className="text-cyan-300 font-medium">{brainLabel}</strong>
-        </span>
-        <span className="text-slate-700" aria-hidden="true">/</span>
-        <span className="whitespace-nowrap">
-          STORAGE: <strong className="text-slate-200 font-medium">{storageLabel}</strong>
-        </span>
-        <span className="text-slate-700" aria-hidden="true">/</span>
-        <span className="whitespace-nowrap">
-          AUTH:{' '}
-          <strong className={isUnlocked ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
-            {isUnlocked ? 'UNLOCKED' : 'LOCKED'}
-          </strong>
-        </span>
       </div>
     </header>
   );

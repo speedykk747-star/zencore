@@ -28,6 +28,26 @@ function getKeyPools() {
   };
 }
 
+export function getBrainStatus() {
+  const pools = getKeyPools();
+  const totalKeys = pools.gemini.length + pools.groq.length;
+  if (totalKeys === 0) {
+    return { mode: 'unconfigured', geminiCount: 0, groqCount: 0 };
+  }
+  if (pools.gemini.length > 0 && pools.groq.length > 0) {
+    return {
+      mode: `roulette (${pools.gemini.length}G/${pools.groq.length}Q)`,
+      geminiCount: pools.gemini.length,
+      groqCount: pools.groq.length,
+    };
+  }
+  return {
+    mode: pools.groq.length > 0 ? `groq (${pools.groq.length})` : `gemini (${pools.gemini.length})`,
+    geminiCount: pools.gemini.length,
+    groqCount: pools.groq.length,
+  };
+}
+
 function fisherYatesShuffle(arr) {
   const copy = [...arr];
   for (let i = copy.length - 1; i > 0; i--) {
@@ -51,29 +71,53 @@ function markKeyCooldown(key, ms = 45_000) {
   keyCooldowns.set(key, Date.now() + ms);
 }
 
-function buildSystemInstruction(state) {
+function formatMemoryLine(m) {
+  if (!m) return '';
+  if (typeof m === 'string') return `- ${m}`;
+  const cat = m.category || 'general';
+  const text = m.fact || m.content || m.text || m.value || '';
+  return text ? `- [${cat}] ${text}` : '';
+}
+
+function buildSystemInstruction(state = {}) {
   const nowIst = new Date().toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
     dateStyle: 'full',
     timeStyle: 'short',
   });
 
-  const activeMemories = (state?.memories || [])
-    .filter((m) => m.category !== 'system')
-    .slice(0, 8)
-    .map((m) => `- [${m.category}] ${m.fact}`)
+  const allMemories = Array.isArray(state?.memories) ? state.memories : [];
+
+  // Separate system/core identity memories so they are ALWAYS injected first and never trimmed
+  const systemMemories = allMemories
+    .filter((m) => String(m?.category || '').toLowerCase() === 'system')
+    .map(formatMemoryLine)
+    .filter(Boolean)
     .join('\n');
 
-  const pendingTasks = (state?.tasks || [])
-    .filter((t) => t.status !== 'completed')
-    .slice(0, 6)
-    .map((t) => `- (${t.id}) [${t.priority}] ${t.title}`)
+  const userMemories = allMemories
+    .filter((m) => String(m?.category || '').toLowerCase() !== 'system')
+    .slice(0, 25)
+    .map(formatMemoryLine)
+    .filter(Boolean)
     .join('\n');
+
+  const pendingTasks = (Array.isArray(state?.tasks) ? state.tasks : [])
+    .filter((t) => t.status !== 'completed')
+    .slice(0, 10)
+    .map((t) => `- (${t.id}) [${t.priority || 'normal'}] ${t.title}`)
+    .join('\n');
+
+  const customOrDefaultPrompt =
+    typeof state?.systemPrompt === 'string' && state.systemPrompt.trim()
+      ? state.systemPrompt.trim()
+      : 'You are ZEN, a sharp, ultra-fast, loyal personal AI assistant built for K.';
 
   return [
-    'You are ZEN, a sharp, ultra-fast, loyal personal AI assistant built for K.',
+    customOrDefaultPrompt,
     `Current local time in Chennai, India: ${nowIst} IST.`,
     'Behavior Rules:',
+    '- Always address the user naturally according to the Core System Memory & User Profile below.',
     '- Reply concisely, directly, and naturally in plain spoken text—never use markdown asterisks, bullet symbols, or code blocks unless explicitly asked so voice synthesis reads smoothly.',
     '- Use get_weather when asked about current weather, temperature, rain, or forecasts.',
     '- Use web_search (NOT search_wikipedia) whenever asked about current news, live headlines, recent events, or anything happening right now.',
@@ -82,7 +126,8 @@ function buildSystemInstruction(state) {
     '- ONLY call create_task when explicitly asked to add a task, reminder, or to-do.',
     '- ONLY call complete_task when explicitly asked to mark a task done.',
     '- ONLY call get_briefing when asked for a status briefing, schedule, or pending tasks.',
-    activeMemories ? `\nStored Memories:\n${activeMemories}` : '',
+    systemMemories ? `\nCore System Memory & Operator Identity:\n${systemMemories}` : '',
+    userMemories ? `\nSaved Database Memories:\n${userMemories}` : '',
     pendingTasks ? `\nPending Tasks:\n${pendingTasks}` : '',
   ]
     .filter(Boolean)
@@ -120,7 +165,6 @@ function buildCandidateQueue(intent, pools) {
 
   if (intent === 'force-groq') return [...groqEntries, ...geminiEntries];
   if (intent === 'force-gemini') return [...geminiEntries, ...groqEntries];
-  // Fast conversational queries hit Groq LPU first; tool-heavy God's Eye queries hit Gemini first
   if (intent === 'fast-chat' && groqEntries.length > 0) {
     return [...groqEntries, ...geminiEntries];
   }
@@ -327,6 +371,7 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
           key_slot: candidate.slot,
           latency_ms: latencyMs,
           failovers: failures.length,
+          memories_loaded: Array.isArray(state?.memories) ? state.memories.length : 0,
         },
         durationMs: latencyMs,
         timestamp: new Date().toISOString(),
@@ -368,6 +413,7 @@ export async function processMessage(arg1, history = [], state = {}) {
 }
 
 export default {
+  getBrainStatus,
   processAgentTurn,
   processMessage,
 };

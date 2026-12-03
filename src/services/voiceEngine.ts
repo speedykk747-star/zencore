@@ -114,6 +114,9 @@ export class ZenVoiceEngine {
   private readonly silenceDelayMs = 2400;
   private callbacks: VoiceCallbacks;
   private preferredVoice: SpeechSynthesisVoice | null = null;
+  private customVoiceName: string = '';
+  private speechRate: number = 1.03;
+  private speechPitch: number = 0.92;
 
   constructor(callbacks: VoiceCallbacks) {
     this.callbacks = callbacks;
@@ -383,6 +386,18 @@ export class ZenVoiceEngine {
     this.wakeForCommand();
   }
 
+  public updateVoiceSettings(opts: { voiceName?: string; rate?: number; pitch?: number }) {
+    if (typeof opts.voiceName === 'string') {
+      this.customVoiceName = opts.voiceName;
+    }
+    if (typeof opts.rate === 'number' && Number.isFinite(opts.rate)) {
+      this.speechRate = Math.min(2, Math.max(0.5, opts.rate));
+    }
+    if (typeof opts.pitch === 'number' && Number.isFinite(opts.pitch)) {
+      this.speechPitch = Math.min(2, Math.max(0.5, opts.pitch));
+    }
+  }
+
   public speak(text: string, muted = false, reopenFollowUp = true) {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     this.stopSpeaking();
@@ -397,9 +412,17 @@ export class ZenVoiceEngine {
     }
 
     const utterance = new SpeechSynthesisUtterance(clean);
-    if (this.preferredVoice) utterance.voice = this.preferredVoice;
-    utterance.rate = 1.03;
-    utterance.pitch = 0.92;
+    const voices = window.speechSynthesis.getVoices();
+    const chosenVoice = this.customVoiceName
+      ? voices.find((v) => v.name === this.customVoiceName || v.voiceURI === this.customVoiceName)
+      : null;
+    if (chosenVoice) {
+      utterance.voice = chosenVoice;
+    } else if (this.preferredVoice) {
+      utterance.voice = this.preferredVoice;
+    }
+    utterance.rate = this.speechRate;
+    utterance.pitch = this.speechPitch;
 
     utterance.onstart = () => {
       this.isSpeaking = true;

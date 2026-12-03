@@ -27,11 +27,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`JARVIS Core running on http://0.0.0.0:${PORT}`);
+    console.log(`ZEN Core running on http://0.0.0.0:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start JARVIS Core server:', err);
+  console.error('Failed to start ZEN Core server:', err);
   process.exit(1);
 });

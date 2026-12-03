@@ -11,23 +11,67 @@
   body,
   #root {
     height: 100%;
-    background-color: #090d16;
-    color: #e2e8f0;
+    background-color: #000000;
+    color: #e4e4e7;
     font-family: var(--font-sans);
   }
 }
 
 .hud-grid-bg {
+  background-color: #000000;
   background-image:
-    linear-gradient(to right, rgba(34, 211, 238, 0.035) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(34, 211, 238, 0.035) 1px, transparent 1px);
-  background-size: 32px 32px;
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 36px 36px;
 }
 
-/* Subtle tactical scrollbars */
+@keyframes zenSpinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes zenSpinReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes zenBlink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.zen-spin-slow {
+  animation: zenSpinSlow 24s linear infinite;
+}
+
+.zen-spin-active {
+  animation: zenSpinSlow 3.2s linear infinite;
+}
+
+.zen-spin-reverse {
+  animation: zenSpinReverse 16s linear infinite;
+}
+
+.zen-cursor {
+  animation: zenBlink 0.9s steps(1, end) infinite;
+}
+
+/* Monochrome tactical scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
@@ -35,12 +79,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.2);
-  border-radius: 3px;
+  background: rgba(161, 161, 170, 0.2);
+  border-radius: 2px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(34, 211, 238, 0.35);
+  background: rgba(244, 244, 245, 0.35);
 }
 
 @media (prefers-reduced-motion: reduce) {

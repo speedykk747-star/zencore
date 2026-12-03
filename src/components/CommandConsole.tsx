@@ -1,13 +1,17 @@
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { Mic, Radio, Send, Terminal, Volume2, VolumeX } from 'lucide-react';
-import type { ChatMessage } from '../types/jarvis';
+import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { Mic, Radio, Send, Volume2, VolumeX } from 'lucide-react';
+import type { ChatMessage, ViewMode } from '../types/zen';
 import { ToolExecutionCard } from './ToolExecutionCard';
+import { WordRevealText } from './WordRevealText';
+import { ZenVisualizer } from './ZenVisualizer';
 
 interface VoiceStateProps {
   isListening: boolean;
   isWakeArmed: boolean;
   isAwakeCapturing: boolean;
   isSpeaking: boolean;
+  clapLevel?: number;
+  clapCount?: number;
 }
 
 interface CommandConsoleProps {
@@ -17,29 +21,12 @@ interface CommandConsoleProps {
   voiceState: VoiceStateProps;
   liveTranscript: string;
   isVoiceMuted: boolean;
+  viewMode: ViewMode;
+  wordRevealSpeedMs: number;
   onTriggerListen: () => void;
   onToggleWakeMode: () => void;
   onToggleMute: () => void;
 }
-
-const STARTER_PROMPTS = [
-  {
-    label: 'Run Briefing',
-    prompt: 'Give me my status briefing',
-  },
-  {
-    label: 'Create High-Priority Task',
-    prompt: 'Create a high priority task to verify Vercel environment variables tomorrow',
-  },
-  {
-    label: 'Save Preference Memory',
-    prompt: 'Remember my work preference: async status updates before 10am',
-  },
-  {
-    label: 'Multi-Tool Command',
-    prompt: 'Remember I deploy on Fridays and create a medium priority task to test cron briefing today',
-  },
-];
 
 function formatTime(iso: string): string {
   try {
@@ -61,6 +48,8 @@ export function CommandConsole({
   voiceState,
   liveTranscript,
   isVoiceMuted,
+  viewMode,
+  wordRevealSpeedMs,
   onTriggerListen,
   onToggleWakeMode,
   onToggleMute,
@@ -69,8 +58,19 @@ export function CommandConsole({
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isSending]);
+    if (viewMode === 'conversation') {
+      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, isSending, viewMode]);
+
+  const latestAssistantMessage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'assistant') {
+        return messages[i];
+      }
+    }
+    return null;
+  }, [messages]);
 
   async function submitText(text: string) {
     const trimmed = text.trim();
@@ -91,193 +91,220 @@ export function CommandConsole({
     }
   }
 
-  // Show live voice capture directly inside the input box when actively speaking
   const displayedValue = voiceState.isAwakeCapturing ? liveTranscript : input;
+  const isHudMode = viewMode === 'hud';
 
   return (
     <section
-      aria-label="Command Console"
-      className="flex min-h-0 flex-1 flex-col bg-[#090D16]"
+      aria-label="ZEN HUD Stage"
+      className="flex min-h-0 flex-1 flex-col bg-black"
     >
-      {/* Console Header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-800/80 px-4 py-3 sm:px-6">
-        <div className="flex items-center gap-2">
-          <Terminal className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-          <h2 className="font-display text-sm font-semibold tracking-tight text-slate-100">
-            Command Console
-          </h2>
-        </div>
-        <div className="font-mono text-[11px] tabular-nums text-slate-500">
-          {messages.length} {messages.length === 1 ? 'entry' : 'entries'} · POST /api/agent
-        </div>
-      </div>
+      {/* Main Center Stage: Switches smoothly between Clean HUD Mode and Conversation Mode */}
+      <div className="relative flex min-h-0 flex-1 flex-col lg:flex-row overflow-hidden">
+        {/* Visualizer Column (Centered in HUD Mode, Aside in Conversation Mode) */}
+        <div
+          className={`flex flex-col items-center justify-center transition-all duration-500 ease-out ${
+            isHudMode
+              ? 'flex-1 px-4 py-4'
+              : 'shrink-0 border-b lg:border-b-0 lg:border-r border-zinc-900 bg-black px-6 py-4 lg:w-72 xl:w-80'
+          }`}
+        >
+          <ZenVisualizer
+            isWakeArmed={voiceState.isWakeArmed}
+            isAwakeCapturing={voiceState.isAwakeCapturing}
+            isSpeaking={voiceState.isSpeaking}
+            isThinking={isSending}
+            clapLevel={voiceState.clapLevel ?? 0}
+            compact={!isHudMode}
+          />
 
-      {/* Conversation Stream */}
-      <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-        <div className="mx-auto flex max-w-3xl flex-col gap-5">
-          {messages.map((msg) => {
-            const isUser = msg.role === 'user';
-            return (
-              <article
-                key={msg.id}
-                className={`flex flex-col gap-2 ${isUser ? 'items-end' : 'items-start'}`}
-              >
-                <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-slate-500">
-                  <span className={isUser ? 'text-slate-300' : 'text-cyan-400'}>
-                    {isUser ? 'K' : msg.source === 'cron-briefing' ? 'ZEN · CRON BRIEFING' : 'ZEN'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{formatTime(msg.timestamp)}</span>
+          {/* Clean HUD Mode: Word-by-word reveal of ZEN's current response */}
+          {isHudMode && (
+            <div className="mt-6 w-full max-w-2xl px-2 text-center min-h-[3.5rem] flex items-center justify-center">
+              {isSending ? (
+                <div className="font-mono text-xs tracking-[0.2em] uppercase text-zinc-400 animate-pulse">
+                  PROCESSING…
                 </div>
+              ) : latestAssistantMessage ? (
+                <WordRevealText
+                  key={latestAssistantMessage.id}
+                  text={latestAssistantMessage.content}
+                  speedMs={wordRevealSpeedMs}
+                  className="text-sm sm:text-base leading-relaxed text-zinc-200 font-normal"
+                />
+              ) : null}
+            </div>
+          )}
+        </div>
 
-                <div
-                  className={`w-full max-w-[92%] sm:max-w-[85%] rounded-xl border px-4 py-3 text-sm leading-relaxed ${
-                    isUser
-                      ? 'border-cyan-500/30 bg-[#101C2E] text-slate-100'
-                      : 'border-slate-800/90 bg-[#0E1525] text-slate-200'
-                  }`}
-                >
-                  <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-
-                  {msg.tool_logs && msg.tool_logs.length > 0 && (
-                    <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-3">
-                      <div className="font-mono text-[10px] tracking-wider uppercase text-slate-500">
-                        Tool Execution ({msg.tool_logs.length})
+        {/* Conversation Mode: Active Session Feed */}
+        {!isHudMode && (
+          <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-8 transition-opacity duration-300">
+            <div className="mx-auto flex max-w-3xl flex-col gap-5">
+              {messages.length === 0 && !isSending ? (
+                <div className="py-16 text-center font-mono text-xs tracking-widest uppercase text-zinc-600">
+                  SESSION READY // NO MESSAGES
+                </div>
+              ) : (
+                messages.map((msg) => {
+                  const isUser = msg.role === 'user';
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`flex flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}
+                    >
+                      <div className="flex items-center gap-2 font-mono text-[10px] tracking-wider tabular-nums text-zinc-500 uppercase">
+                        <span className={isUser ? 'text-zinc-300' : 'text-zinc-100'}>
+                          {isUser ? 'K' : msg.source === 'cron-briefing' ? 'ZEN · BRIEFING' : 'ZEN'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatTime(msg.timestamp)}</span>
                       </div>
-                      {msg.tool_logs.map((log) => (
-                        <ToolExecutionCard key={log.id} log={log} />
-                      ))}
-                    </div>
-                  )}
+
+                      <div
+                        className={`w-full max-w-[92%] sm:max-w-[85%] border px-4 py-3 text-sm leading-relaxed ${
+                          isUser
+                            ? 'border-zinc-700 bg-zinc-950 text-zinc-100'
+                            : 'border-zinc-800/90 bg-black text-zinc-200'
+                        }`}
+                      >
+                        <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+
+                        {msg.tool_logs && msg.tool_logs.length > 0 && (
+                          <div className="mt-3 space-y-2 border-t border-zinc-800/80 pt-3">
+                            <div className="font-mono text-[10px] tracking-wider uppercase text-zinc-500">
+                              EXECUTION LOG ({msg.tool_logs.length})
+                            </div>
+                            {msg.tool_logs.map((log) => (
+                              <ToolExecutionCard key={log.id} log={log} />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })
+              )}
+
+              {isSending && (
+                <div className="flex flex-col items-start gap-1.5">
+                  <div className="font-mono text-[10px] tracking-wider uppercase text-zinc-400">
+                    ZEN · PROCESSING
+                  </div>
+                  <div className="border border-zinc-800 bg-black px-4 py-3 font-mono text-xs text-zinc-400">
+                    Thinking…
+                  </div>
                 </div>
-              </article>
-            );
-          })}
+              )}
 
-          {isSending && (
-            <div className="flex flex-col items-start gap-2">
-              <div className="font-mono text-[11px] text-cyan-400">ZEN · PROCESSING</div>
-              <div className="rounded-xl border border-slate-800 bg-[#0E1525] px-4 py-3 font-mono text-xs text-slate-400">
-                Thinking…
-              </div>
+              <div ref={scrollEndRef} />
             </div>
-          )}
-
-          {/* Quick Starter Triggers */}
-          {messages.length <= 1 && !isSending && (
-            <div className="mt-2 rounded-xl border border-slate-800/80 bg-[#0C1220] p-4">
-              <p className="mb-3 text-xs font-medium text-slate-400">
-                Quick commands or say "Zen" hands-free:
-              </p>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {STARTER_PROMPTS.map((item) => (
-                  <button
-                    key={item.label}
-                    type="button"
-                    onClick={() => void submitText(item.prompt)}
-                    className="group flex flex-col items-start rounded-lg border border-slate-800 bg-[#090D16] px-3.5 py-2.5 text-left transition-colors hover:border-cyan-500/40 hover:bg-[#0E1627] focus-visible:outline-2 focus-visible:outline-cyan-400"
-                  >
-                    <span className="text-xs font-medium text-cyan-300 group-hover:text-cyan-200">
-                      {item.label}
-                    </span>
-                    <span className="mt-0.5 line-clamp-1 text-xs text-slate-400">
-                      {item.prompt}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <div ref={scrollEndRef} />
-        </div>
+          </div>
+        )}
       </div>
 
-      {/* Unified Command & Voice Input Dock */}
-      <div className="shrink-0 border-t border-slate-800/80 bg-[#0B111E] px-4 py-3 sm:px-6">
-        <div className="mx-auto max-w-3xl">
-          {/* Unified Voice Status & Controls */}
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onToggleWakeMode}
-                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors ${
-                  voiceState.isAwakeCapturing
-                    ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 animate-pulse'
-                    : voiceState.isWakeArmed
-                      ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
-                      : 'border-slate-800 bg-[#090D16] text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Radio className="h-3.5 w-3.5 text-cyan-400" />
-                <span>
-                  {voiceState.isAwakeCapturing
-                    ? 'Capturing (auto-sends after 1.8s pause)...'
-                    : voiceState.isWakeArmed
-                      ? 'Wake Armed: Say "Zen"'
-                      : 'Wake "Zen": OFF'}
-                </span>
-              </button>
+      {/* Bottom-Center Controls & Live Typing Transcript (NO silence countdown bar) */}
+      <div className="shrink-0 px-4 pt-2 pb-5 sm:px-6">
+        <div className="mx-auto max-w-2xl">
+          {/* Centered Wake Mode & Mute Toggles */}
+          <div className="mb-2.5 flex flex-wrap items-center justify-center gap-2 font-mono text-[10px] tracking-wider uppercase">
+            <button
+              type="button"
+              onClick={onToggleWakeMode}
+              className={`inline-flex h-7 items-center gap-1.5 border px-3 transition-colors focus-visible:outline-1 focus-visible:outline-zinc-400 ${
+                voiceState.isAwakeCapturing
+                  ? 'border-zinc-200 bg-zinc-900 text-white'
+                  : voiceState.isWakeArmed
+                    ? 'border-zinc-500 bg-zinc-950 text-zinc-200'
+                    : 'border-zinc-800 bg-black text-zinc-500 hover:border-zinc-600 hover:text-zinc-300'
+              }`}
+            >
+              <Radio className={`h-3 w-3 ${voiceState.isAwakeCapturing ? 'animate-pulse text-white' : ''}`} />
+              <span>
+                {voiceState.isAwakeCapturing
+                  ? 'CAPTURING VOICE'
+                  : voiceState.isWakeArmed
+                    ? 'WAKE: ARMED'
+                    : 'WAKE: OFF'}
+              </span>
+            </button>
 
-              <button
-                type="button"
-                onClick={onToggleMute}
-                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 transition-colors ${
-                  isVoiceMuted
-                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
-                    : 'border-slate-800 bg-[#090D16] text-slate-300 hover:text-white'
-                }`}
-              >
-                {isVoiceMuted ? (
-                  <VolumeX className="h-3.5 w-3.5" />
-                ) : (
-                  <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
-                )}
-                <span>{isVoiceMuted ? 'Voice Muted' : voiceState.isSpeaking ? 'ZEN Speaking…' : 'Voice On'}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={onToggleMute}
+              className={`inline-flex h-7 items-center gap-1.5 border px-3 transition-colors focus-visible:outline-1 focus-visible:outline-zinc-400 ${
+                isVoiceMuted
+                  ? 'border-zinc-800 bg-black text-zinc-500 hover:border-zinc-600 hover:text-zinc-300'
+                  : 'border-zinc-600 bg-zinc-950 text-zinc-200 hover:border-zinc-400'
+              }`}
+            >
+              {isVoiceMuted ? (
+                <VolumeX className="h-3 w-3" />
+              ) : (
+                <Volume2 className="h-3 w-3" />
+              )}
+              <span>
+                {isVoiceMuted ? 'VOICE: MUTED' : voiceState.isSpeaking ? 'VOICE: SPEAKING' : 'VOICE: ON'}
+              </span>
+            </button>
 
-            <span className="font-mono text-[11px] text-slate-500">Hotkey: Alt + Z</span>
+            <span className="hidden sm:inline-block px-2 text-zinc-600">ALT+Z</span>
           </div>
 
+          {/* Input Box with Live Typing Transcript Stream */}
           <form onSubmit={handleFormSubmit} className="flex items-end gap-2">
             <button
               type="button"
               onClick={onTriggerListen}
               title="Speak now (Alt + Z)"
               aria-label="Speak now"
-              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+              className={`flex h-11 w-11 shrink-0 items-center justify-center border transition-colors focus-visible:outline-1 focus-visible:outline-zinc-400 ${
                 voiceState.isAwakeCapturing
-                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200 animate-pulse'
-                  : 'border-slate-700/90 bg-[#090D16] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-300'
+                  ? 'border-zinc-200 bg-zinc-900 text-white animate-pulse'
+                  : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-100'
               }`}
             >
               <Mic className="h-4 w-4" aria-hidden="true" />
             </button>
 
-            <textarea
-              rows={1}
-              value={displayedValue}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={
-                voiceState.isAwakeCapturing
-                  ? 'Listening… pause 1.8s when finished'
-                  : 'Say "Zen…" or type a command (Alt+Z to speak)'
-              }
-              aria-label="Command input"
-              className="min-h-11 max-h-32 flex-1 resize-none rounded-lg border border-slate-700/90 bg-[#090D16] px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400/50"
-            />
+            <div className="relative flex-1">
+              {voiceState.isAwakeCapturing ? (
+                <div
+                  aria-live="polite"
+                  aria-label="Live voice transcript"
+                  className="flex min-h-11 max-h-32 w-full items-center overflow-y-auto border border-zinc-400 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+                >
+                  <span className="whitespace-pre-wrap break-words">
+                    {liveTranscript || (
+                      <span className="text-zinc-500">Listening…</span>
+                    )}
+                    <span
+                      aria-hidden="true"
+                      className="zen-cursor ml-0.5 inline-block h-4 w-[2px] translate-y-[2px] bg-zinc-100"
+                    />
+                  </span>
+                </div>
+              ) : (
+                <textarea
+                  rows={1}
+                  value={displayedValue}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder="Command ZEN or press Alt+Z…"
+                  aria-label="Command input"
+                  className="min-h-11 max-h-32 w-full resize-none border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-400 focus:outline-none"
+                />
+              )}
+            </div>
 
             <button
               type="submit"
-              disabled={!displayedValue.trim() || isSending}
+              disabled={!displayedValue.trim() || isSending || voiceState.isAwakeCapturing}
               aria-label="Send command"
-              className="flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-cyan-400 px-4 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+              className="flex h-11 shrink-0 items-center justify-center gap-2 bg-zinc-100 px-4 font-mono text-xs font-semibold uppercase tracking-wider text-black transition-colors hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300 disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap"
             >
               <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Send</span>
+              <span className="hidden sm:inline">SEND</span>
             </button>
           </form>
         </div>

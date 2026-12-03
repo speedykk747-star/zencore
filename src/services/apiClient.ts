@@ -4,9 +4,10 @@ import type {
   AuthStatusResponse,
   CronBriefingResponse,
   StateSnapshot,
+  SystemPromptResponse,
   TaskItem,
   TaskStatus,
-} from '../types/jarvis';
+} from '../types/zen';
 
 async function parseResponse<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
@@ -15,7 +16,9 @@ async function parseResponse<T>(res: Response): Promise<T> {
       typeof data?.error === 'string' && data.error
         ? data.error
         : `Request failed with status ${res.status}`;
-    throw new Error(message);
+    const err = new Error(message) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return data as T;
 }
@@ -77,6 +80,17 @@ export async function sendAgentMessage(
   return parseResponse<AgentResponse>(res);
 }
 
+export async function triggerHudBriefing(token: string): Promise<CronBriefingResponse> {
+  const res = await fetch('/api/briefing', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  return parseResponse<CronBriefingResponse>(res);
+}
+
 export async function triggerCronBriefing(cronSecret: string): Promise<CronBriefingResponse> {
   const res = await fetch('/api/cron/briefing', {
     method: 'POST',
@@ -122,4 +136,38 @@ export async function deleteMemoryApi(token: string, memoryId: string): Promise<
     },
   });
   await parseResponse<{ deleted: boolean }>(res);
+}
+
+export async function fetchSystemPrompt(token: string): Promise<SystemPromptResponse> {
+  const res = await fetch('/api/settings/system-prompt', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  return parseResponse<SystemPromptResponse>(res);
+}
+
+export async function saveSystemPromptApi(
+  token: string,
+  prompt: string,
+): Promise<SystemPromptResponse> {
+  const res = await fetch('/api/settings/system-prompt', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ prompt }),
+  });
+  return parseResponse<SystemPromptResponse>(res);
+}
+
+export async function resetSystemPromptApi(token: string): Promise<SystemPromptResponse> {
+  const res = await fetch('/api/settings/system-prompt', {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  return parseResponse<SystemPromptResponse>(res);
 }

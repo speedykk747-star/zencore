@@ -1,5 +1,5 @@
 {
-  "name": "JARVIS Core",
+  "name": "ZEN Core",
   "description": "Portable full-stack personal AI assistant HUD with modular brain adapter, in-memory storage interface, tool registry, and self-contained PIN auth gate.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

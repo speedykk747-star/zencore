@@ -1,16 +1,20 @@
 import crypto from 'node:crypto';
-import { getClaimedPasscodeHash, setClaimedPasscodeHash } from './storageService.js';
+import {
+  getClaimedPasscodeHash,
+  loadClaimedPasscodeHash,
+  saveClaimedPasscodeHash,
+  setClaimedPasscodeHash,
+} from './storageService.js';
 
 /**
- * JARVIS Core — Self-Contained PIN / Passcode Auth Service
+ * ZEN Core — Self-Contained PIN / Passcode Auth Service
  *
  * Independent of any third-party OAuth provider.
  * Validates passcodes against process.env.APP_SECRET (with an optional one-time
  * first-run claim fallback when APP_SECRET is unset in preview/local dev).
  */
 
-const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32);
-const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 const revokedTokens = new Set();
 const failedAttempts = new Map();
 
@@ -19,12 +23,20 @@ function getEnvSecret() {
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
 }
 
-function getSigningKey() {
+function getSigningKey(claimedRecord = getClaimedPasscodeHash()) {
   const envSecret = getEnvSecret();
   if (envSecret) {
-    return crypto.createHash('sha256').update(`jarvis-session-key:${envSecret}`).digest();
+    return crypto.createHash('sha256').update(`zen-session-key:${envSecret}`).digest();
   }
-  return EPHEMERAL_SIGNING_KEY;
+  if (claimedRecord?.derived) {
+    return crypto.createHash('sha256').update(`zen-session-key:${claimedRecord.derived}`).digest();
+  }
+  const fallbackSeed =
+    process.env.DB_SERVICE_KEY?.trim() ||
+    process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+    process.env.VERCEL_URL ||
+    'zen-local-fallback-key';
+  return crypto.createHash('sha256').update(`zen-session-key:${fallbackSeed}`).digest();
 }
 
 function sha256Buffer(value) {
@@ -52,6 +64,16 @@ function verifyClaimedPasscode(passcode, hashRecord) {
 export function getAuthConfiguration() {
   const envSecret = getEnvSecret();
   const claimed = getClaimedPasscodeHash();
+  return {
+    envSecretConfigured: Boolean(envSecret),
+    claimedFallbackActive: !envSecret && Boolean(claimed),
+    requiresSetup: !envSecret && !claimed,
+  };
+}
+
+export async function getAuthConfigurationAsync() {
+  const envSecret = getEnvSecret();
+  const claimed = envSecret ? null : await loadClaimedPasscodeHash();
   return {
     envSecretConfigured: Boolean(envSecret),
     claimedFallbackActive: !envSecret && Boolean(claimed),
@@ -105,6 +127,23 @@ export function claimInitialPasscode(passcode) {
   return { ok: true };
 }
 
+export async function claimInitialPasscodeAsync(passcode) {
+  const config = await getAuthConfigurationAsync();
+  if (!config.requiresSetup) {
+    return { ok: false, error: 'Passcode is already configured.' };
+  }
+  const clean = String(passcode ?? '').trim();
+  if (clean.length < 4 || clean.length > 64) {
+    return { ok: false, error: 'Passcode must be between 4 and 64 characters.' };
+  }
+  const hashRecord = hashPasscodeWithSalt(clean);
+  const saved = await saveClaimedPasscodeHash(hashRecord);
+  if (!saved) {
+    return { ok: false, error: 'Passcode has already been claimed.' };
+  }
+  return { ok: true };
+}
+
 export function verifyPasscode(candidate) {
   const clean = String(candidate ?? '').trim();
   if (!clean) {
@@ -125,11 +164,30 @@ export function verifyPasscode(candidate) {
   return false;
 }
 
+export async function verifyPasscodeAsync(candidate) {
+  const clean = String(candidate ?? '').trim();
+  if (!clean) {
+    return false;
+  }
+
+  const envSecret = getEnvSecret();
+  if (envSecret) {
+    return crypto.timingSafeEqual(sha256Buffer(clean), sha256Buffer(envSecret));
+  }
+
+  const claimed = await loadClaimedPasscodeHash();
+  if (claimed) {
+    return verifyClaimedPasscode(clean, claimed);
+  }
+
+  return false;
+}
+
 export function issueSessionToken() {
   const issuedAt = Date.now();
   const expiresAt = issuedAt + SESSION_TTL_MS;
   const payloadObj = {
-    sub: 'jarvis-operator',
+    sub: 'zen-operator',
     iat: issuedAt,
     exp: expiresAt,
     jti: crypto.randomBytes(12).toString('hex'),
@@ -144,6 +202,42 @@ export function issueSessionToken() {
     token: `${payloadB64}.${signature}`,
     expiresAt: new Date(expiresAt).toISOString(),
   };
+}
+
+export async function verifySessionTokenAsync(token) {
+  if (typeof token !== 'string' || !token.includes('.')) {
+    return null;
+  }
+  if (revokedTokens.has(token)) {
+    return null;
+  }
+
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return null;
+  }
+  const [payloadB64, signature] = parts;
+  const claimed = getEnvSecret() ? null : await loadClaimedPasscodeHash();
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningKey(claimed))
+    .update(payloadB64)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(signature);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!payload.exp || Date.now() > payload.exp) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 export function verifySessionToken(token) {

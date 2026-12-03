@@ -1,19 +1,31 @@
-import { useMemo, useState } from 'react';
-import { Check, RefreshCw, Search, Trash2 } from 'lucide-react';
-import type { MemoryCategory, StateSnapshot, TaskStatus } from '../types/jarvis';
+import { useEffect, useMemo, useState } from 'react';
+import { Check, Lock, RefreshCw, RotateCcw, Save, Search, Trash2, X } from 'lucide-react';
+import type {
+  FrontendSettings,
+  MemoryCategory,
+  StateSnapshot,
+  TaskStatus,
+  ViewMode,
+} from '../types/zen';
 
 interface DataDrawerProps {
+  isOpen: boolean;
+  onClose: () => void;
   state: StateSnapshot | null;
   isLoading: boolean;
   error: string | null;
   highlightedIds: Set<string>;
+  settings: FrontendSettings;
+  onUpdateSettings: (patch: Partial<FrontendSettings>) => void;
+  onSaveSystemPrompt: (prompt: string) => Promise<void>;
+  onResetSystemPrompt: () => Promise<void>;
   onRefresh: () => void;
   onToggleTask: (taskId: string, nextStatus: TaskStatus) => Promise<void>;
   onDeleteTask: (taskId: string) => Promise<void>;
   onDeleteMemory: (memoryId: string) => Promise<void>;
 }
 
-type DrawerTab = 'tasks' | 'memories';
+type DrawerTab = 'memories' | 'tasks' | 'settings';
 type TaskFilter = 'all' | 'pending' | 'completed';
 
 function formatShortDate(iso: string): string {
@@ -31,20 +43,61 @@ function formatShortDate(iso: string): string {
 }
 
 export function DataDrawer({
+  isOpen,
+  onClose,
   state,
   isLoading,
   error,
   highlightedIds,
+  settings,
+  onUpdateSettings,
+  onSaveSystemPrompt,
+  onResetSystemPrompt,
   onRefresh,
   onToggleTask,
   onDeleteTask,
   onDeleteMemory,
 }: DataDrawerProps) {
-  const [activeTab, setActiveTab] = useState<DrawerTab>('tasks');
-  const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
+  const [activeTab, setActiveTab] = useState<DrawerTab>('memories');
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>('pending');
   const [memoryCategory, setMemoryCategory] = useState<'all' | MemoryCategory>('all');
   const [memoryQuery, setMemoryQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Live System Prompt editor state
+  const [promptDraft, setPromptDraft] = useState(state?.systemPrompt ?? '');
+  const [promptSaving, setPromptSaving] = useState(false);
+  const [promptFeedback, setPromptFeedback] = useState<string | null>(null);
+
+  // Available speechSynthesis voices
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+
+  useEffect(() => {
+    if (typeof state?.systemPrompt === 'string') {
+      setPromptDraft(state.systemPrompt);
+    }
+  }, [state?.systemPrompt]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const loadVoices = () => {
+      setVoices(window.speechSynthesis.getVoices());
+    };
+    loadVoices();
+    window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   const tasks = state?.tasks ?? [];
   const memories = state?.memories ?? [];
@@ -54,15 +107,20 @@ export function DataDrawer({
     return tasks.filter((t) => t.status === taskFilter);
   }, [tasks, taskFilter]);
 
-  const filteredMemories = useMemo(() => {
+  const { coreMemories, savedMemories } = useMemo(() => {
     const q = memoryQuery.trim().toLowerCase();
-    return memories.filter((m) => {
+    const matches = memories.filter((m) => {
       if (memoryCategory !== 'all' && m.category !== memoryCategory) return false;
       if (q && !m.fact.toLowerCase().includes(q) && !m.category.toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
+
+    return {
+      coreMemories: matches.filter((m) => m.category === 'system' || m.locked),
+      savedMemories: matches.filter((m) => m.category !== 'system' && !m.locked),
+    };
   }, [memories, memoryCategory, memoryQuery]);
 
   async function handleToggle(taskId: string, current: TaskStatus) {
@@ -92,293 +150,545 @@ export function DataDrawer({
     }
   }
 
+  async function handleSavePrompt() {
+    setPromptSaving(true);
+    setPromptFeedback(null);
+    try {
+      await onSaveSystemPrompt(promptDraft);
+      setPromptFeedback('SAVED TO DB');
+      window.setTimeout(() => setPromptFeedback(null), 2500);
+    } catch (err) {
+      setPromptFeedback(err instanceof Error ? err.message : 'SAVE FAILED');
+    } finally {
+      setPromptSaving(false);
+    }
+  }
+
+  async function handleResetPrompt() {
+    setPromptSaving(true);
+    setPromptFeedback(null);
+    try {
+      await onResetSystemPrompt();
+      setPromptFeedback('RESET TO DEFAULT');
+      window.setTimeout(() => setPromptFeedback(null), 2500);
+    } catch (err) {
+      setPromptFeedback(err instanceof Error ? err.message : 'RESET FAILED');
+    } finally {
+      setPromptSaving(false);
+    }
+  }
+
+  if (!isOpen) return null;
+
   return (
-    <aside
-      aria-label="Live State Inspector"
-      className="flex min-h-0 flex-1 lg:flex-none lg:w-[400px] xl:w-[440px] flex-col border-t lg:border-t-0 lg:border-l border-slate-800/80 bg-[#0B111E]"
-    >
-      {/* Inspector Header + Segmented Tabs */}
-      <div className="shrink-0 border-b border-slate-800/80 px-4 py-3">
-        <div className="flex items-center justify-between gap-2">
-          <div
-            role="tablist"
-            aria-label="State Inspector Views"
-            className="flex items-center gap-1 rounded-lg bg-[#090D16] p-1 border border-slate-800/90"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'tasks'}
-              onClick={() => setActiveTab('tasks')}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
-                activeTab === 'tasks'
-                  ? 'bg-slate-800 text-cyan-200'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Tasks <span className="ml-1 font-mono tabular-nums text-[11px] opacity-80">({tasks.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'memories'}
-              onClick={() => setActiveTab('memories')}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
-                activeTab === 'memories'
-                  ? 'bg-slate-800 text-emerald-300'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Memories <span className="ml-1 font-mono tabular-nums text-[11px] opacity-80">({memories.length})</span>
-            </button>
-          </div>
+    <div className="fixed inset-0 z-40 flex justify-end">
+      {/* Backdrop */}
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="fixed inset-0 bg-black/75 backdrop-blur-[2px] transition-opacity"
+      />
 
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={isLoading}
-            title="Sync /api/state"
-            aria-label="Refresh state"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-800 bg-[#090D16] text-slate-400 transition-colors hover:border-slate-700 hover:text-cyan-300 focus-visible:outline-2 focus-visible:outline-cyan-400 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
-          </button>
-        </div>
-
-        {/* Summary Metrics Strip */}
-        <div className="mt-3 flex items-center justify-between font-mono text-[11px] tabular-nums text-slate-400">
-          <span>
-            PENDING <strong className="text-slate-100">{state?.stats.pendingTasks ?? 0}</strong>
-          </span>
-          <span className="text-slate-700" aria-hidden="true">·</span>
-          <span>
-            HIGH <strong className="text-amber-400">{state?.stats.highPriorityPending ?? 0}</strong>
-          </span>
-          <span className="text-slate-700" aria-hidden="true">·</span>
-          <span>
-            MEMORIES <strong className="text-emerald-400">{state?.stats.totalMemories ?? 0}</strong>
-          </span>
-        </div>
-      </div>
-
-      {/* Filter Bar */}
-      <div className="shrink-0 border-b border-slate-800/70 px-4 py-2.5 bg-[#0A0F1B]">
-        {activeTab === 'tasks' ? (
+      {/* Slide-over Panel */}
+      <aside
+        aria-label="System Panel"
+        className="relative z-50 flex h-full w-full max-w-[440px] flex-col border-l border-zinc-800 bg-black text-zinc-100 shadow-2xl"
+      >
+        {/* Header + Tabs */}
+        <div className="shrink-0 border-b border-zinc-800/90 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
-              {(['all', 'pending', 'completed'] as const).map((filterKey) => (
-                <button
-                  key={filterKey}
-                  type="button"
-                  onClick={() => setTaskFilter(filterKey)}
-                  className={`rounded-md px-2.5 py-1 text-xs capitalize transition-colors whitespace-nowrap shrink-0 ${
-                    taskFilter === filterKey
-                      ? 'bg-cyan-500/15 text-cyan-200 font-medium'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {filterKey}
-                </button>
-              ))}
-            </div>
-            <span className="font-mono text-[10px] text-slate-500">GET /api/state</span>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            <div className="relative">
-              <Search
-                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                aria-hidden="true"
-              />
-              <input
-                type="text"
-                value={memoryQuery}
-                onChange={(e) => setMemoryQuery(e.target.value)}
-                placeholder="Filter memories…"
-                aria-label="Filter memories"
-                className="h-8 w-full rounded-md border border-slate-800 bg-[#090D16] pl-8 pr-3 text-xs text-slate-200 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
-              />
-            </div>
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-              {(['all', 'preferences', 'work', 'personal', 'system', 'general'] as const).map(
-                (cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setMemoryCategory(cat)}
-                    className={`rounded-md px-2 py-1 text-[11px] capitalize transition-colors whitespace-nowrap shrink-0 ${
-                      memoryCategory === cat
-                        ? 'bg-emerald-500/15 text-emerald-300 font-medium'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ),
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Live Data List */}
-      <div className="flex-1 overflow-y-auto px-4 py-3">
-        {error && (
-          <div className="mb-3 rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
-            <p>{error}</p>
-            <button
-              type="button"
-              onClick={onRefresh}
-              className="mt-2 font-mono text-[11px] underline hover:text-white"
+            <div
+              role="tablist"
+              aria-label="Panel Sections"
+              className="flex items-center gap-1 border border-zinc-800 bg-zinc-950 p-0.5 font-mono text-[11px] uppercase"
             >
-              Retry sync
-            </button>
-          </div>
-        )}
-
-        {isLoading && !state ? (
-          <div className="space-y-2.5">
-            {[0, 1, 2].map((idx) => (
-              <div
-                key={idx}
-                className="h-16 animate-pulse rounded-lg border border-slate-800/70 bg-slate-900/50"
-              />
-            ))}
-          </div>
-        ) : activeTab === 'tasks' ? (
-          filteredTasks.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-slate-800 px-4 py-8 text-center">
-              <p className="text-xs font-medium text-slate-300">No tasks in this view</p>
-              <p className="mt-1 text-xs text-slate-500">
-                Ask JARVIS to create a task (e.g. &ldquo;Create a high priority task to ship v1 tomorrow&rdquo;).
-              </p>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'memories'}
+                onClick={() => setActiveTab('memories')}
+                className={`px-2.5 py-1.5 transition-colors whitespace-nowrap ${
+                  activeTab === 'memories'
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-zinc-500 hover:text-zinc-200'
+                }`}
+              >
+                MEMORIES ({memories.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'tasks'}
+                onClick={() => setActiveTab('tasks')}
+                className={`px-2.5 py-1.5 transition-colors whitespace-nowrap ${
+                  activeTab === 'tasks'
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-zinc-500 hover:text-zinc-200'
+                }`}
+              >
+                TASKS ({state?.stats.pendingTasks ?? 0})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'settings'}
+                onClick={() => setActiveTab('settings')}
+                className={`px-2.5 py-1.5 transition-colors whitespace-nowrap ${
+                  activeTab === 'settings'
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-zinc-500 hover:text-zinc-200'
+                }`}
+              >
+                SETTINGS
+              </button>
             </div>
-          ) : (
-            <ul className="divide-y divide-slate-800/70">
-              {filteredTasks.map((task) => {
-                const isDone = task.status === 'completed';
-                const isNew = highlightedIds.has(task.id);
-                const priorityColor =
-                  task.priority === 'high'
-                    ? 'text-amber-400'
-                    : task.priority === 'medium'
-                      ? 'text-cyan-300'
-                      : 'text-slate-400';
 
-                return (
-                  <li
-                    key={task.id}
-                    className={`group flex items-start gap-3 py-3 transition-colors ${
-                      isNew ? 'bg-cyan-500/8 -mx-2 px-2 rounded-md' : ''
-                    }`}
-                  >
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={isLoading}
+                title="Sync state"
+                aria-label="Refresh state"
+                className="inline-flex h-8 w-8 items-center justify-center border border-zinc-800 bg-zinc-950 text-zinc-400 transition-colors hover:border-zinc-600 hover:text-white disabled:opacity-40"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                title="Close panel"
+                aria-label="Close panel"
+                className="inline-flex h-8 w-8 items-center justify-center border border-zinc-800 bg-zinc-950 text-zinc-400 transition-colors hover:border-zinc-600 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Sub-filter bar for Tasks & Memories */}
+        {activeTab !== 'settings' && (
+          <div className="shrink-0 border-b border-zinc-900 bg-zinc-950/60 px-4 py-2.5">
+            {activeTab === 'tasks' ? (
+              <div className="flex items-center justify-between gap-2 font-mono text-[11px] uppercase">
+                <div className="flex items-center gap-1">
+                  {(['pending', 'completed', 'all'] as const).map((filterKey) => (
                     <button
+                      key={filterKey}
                       type="button"
-                      disabled={busyId === task.id}
-                      onClick={() => void handleToggle(task.id, task.status)}
-                      aria-label={isDone ? 'Mark task pending' : 'Mark task completed'}
-                      className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
-                        isDone
-                          ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
-                          : 'border-slate-600 hover:border-cyan-400'
+                      onClick={() => setTaskFilter(filterKey)}
+                      className={`px-2.5 py-1 transition-colors ${
+                        taskFilter === filterKey
+                          ? 'bg-zinc-800 text-white'
+                          : 'text-zinc-500 hover:text-zinc-200'
                       }`}
                     >
-                      {isDone && <Check className="h-3 w-3" aria-hidden="true" />}
+                      {filterKey}
                     </button>
-
-                    <div className="min-w-0 flex-1">
-                      <p
-                        className={`text-sm leading-snug break-words ${
-                          isDone ? 'line-through text-slate-500' : 'text-slate-100'
+                  ))}
+                </div>
+                <span className="text-[10px] text-zinc-600 tabular-nums">
+                  {state?.stats.highPriorityPending ?? 0} HIGH
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-600"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={memoryQuery}
+                    onChange={(e) => setMemoryQuery(e.target.value)}
+                    placeholder="Filter memories…"
+                    aria-label="Filter memories"
+                    className="h-8 w-full border border-zinc-800 bg-black pl-8 pr-3 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-center gap-1 overflow-x-auto pb-0.5 font-mono text-[10px] uppercase">
+                  {(['all', 'system', 'preferences', 'work', 'personal', 'general'] as const).map(
+                    (cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setMemoryCategory(cat)}
+                        className={`px-2 py-1 transition-colors whitespace-nowrap shrink-0 ${
+                          memoryCategory === cat
+                            ? 'bg-zinc-800 text-white'
+                            : 'text-zinc-500 hover:text-zinc-200'
                         }`}
                       >
-                        {task.title}
-                      </p>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-slate-500">
-                        <span className={`font-medium uppercase ${priorityColor}`}>
-                          {task.priority}
-                        </span>
-                        {task.due_date && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>due {task.due_date}</span>
-                          </>
-                        )}
-                        <span aria-hidden="true">·</span>
-                        <span>{task.id}</span>
+                        {cat}
+                      </button>
+                    ),
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto px-4 py-4">
+          {error && (
+            <div className="mb-3 border border-zinc-700 bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
+              <p>{error}</p>
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="mt-2 underline hover:text-white"
+              >
+                Retry sync
+              </button>
+            </div>
+          )}
+
+          {activeTab === 'memories' && (
+            <div className="space-y-6">
+              {/* Core / System Memories */}
+              {coreMemories.length > 0 && (
+                <section aria-label="Core System Memories">
+                  <div className="mb-2 flex items-center justify-between border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
+                    <span className="flex items-center gap-1.5">
+                      <Lock className="h-3 w-3 text-zinc-500" />
+                      CORE SYSTEM MEMORIES
+                    </span>
+                    <span className="text-zinc-600">{coreMemories.length}</span>
+                  </div>
+                  <ul className="space-y-2">
+                    {coreMemories.map((mem) => (
+                      <li
+                        key={mem.id}
+                        className="border border-zinc-800/80 bg-zinc-950/70 p-3"
+                      >
+                        <div className="mb-1 flex items-center justify-between font-mono text-[10px] uppercase text-zinc-500">
+                          <span className="text-zinc-300">SYSTEM // LOCKED</span>
+                          <span>{mem.id}</span>
+                        </div>
+                        <p className="text-xs leading-relaxed text-zinc-300 break-words">
+                          {mem.fact}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
+              {/* Saved Memories */}
+              <section aria-label="Saved Memories">
+                <div className="mb-2 flex items-center justify-between border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
+                  <span>SAVED MEMORIES</span>
+                  <span className="text-zinc-600">{savedMemories.length}</span>
+                </div>
+
+                {savedMemories.length === 0 ? (
+                  <div className="border border-dashed border-zinc-800 px-4 py-6 text-center">
+                    <p className="font-mono text-xs text-zinc-400">No saved memories</p>
+                    <p className="mt-1 text-xs text-zinc-600">
+                      Ask ZEN to remember a preference or operational fact.
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-zinc-900">
+                    {savedMemories.map((mem) => {
+                      const isNew = highlightedIds.has(mem.id);
+                      return (
+                        <li
+                          key={mem.id}
+                          className={`group flex items-start gap-3 py-3 transition-colors ${
+                            isNew ? 'bg-zinc-900 -mx-2 px-2' : ''
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="mb-1 flex items-center gap-2 font-mono text-[10px] uppercase tabular-nums text-zinc-500">
+                              <span className="text-zinc-300">{mem.category}</span>
+                              <span>·</span>
+                              <span>{formatShortDate(mem.created_at)}</span>
+                            </div>
+                            <p className="text-sm leading-relaxed text-zinc-200 break-words">
+                              {mem.fact}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={busyId === mem.id}
+                            onClick={() => void handleDeleteMemory(mem.id)}
+                            aria-label="Delete memory"
+                            className="p-1 text-zinc-600 transition-colors hover:text-zinc-200"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            </div>
+          )}
+
+          {activeTab === 'tasks' && (
+            filteredTasks.length === 0 ? (
+              <div className="border border-dashed border-zinc-800 px-4 py-8 text-center">
+                <p className="font-mono text-xs text-zinc-400">No tasks in this view</p>
+                <p className="mt-1 text-xs text-zinc-600">
+                  Ask ZEN to create a task (e.g. &ldquo;Create a high priority task to ship v1 tomorrow&rdquo;).
+                </p>
+              </div>
+            ) : (
+              <ul className="divide-y divide-zinc-900">
+                {filteredTasks.map((task) => {
+                  const isDone = task.status === 'completed';
+                  const isNew = highlightedIds.has(task.id);
+                  return (
+                    <li
+                      key={task.id}
+                      className={`group flex items-start gap-3 py-3 transition-colors ${
+                        isNew ? 'bg-zinc-900 -mx-2 px-2' : ''
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        disabled={busyId === task.id}
+                        onClick={() => void handleToggle(task.id, task.status)}
+                        aria-label={isDone ? 'Mark task pending' : 'Mark task completed'}
+                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border transition-colors ${
+                          isDone
+                            ? 'border-zinc-400 bg-zinc-800 text-white'
+                            : 'border-zinc-700 hover:border-zinc-400'
+                        }`}
+                      >
+                        {isDone && <Check className="h-3 w-3" />}
+                      </button>
+
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-sm leading-snug break-words ${
+                            isDone ? 'line-through text-zinc-600' : 'text-zinc-100'
+                          }`}
+                        >
+                          {task.title}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-zinc-500 uppercase">
+                          <span className={task.priority === 'high' ? 'text-zinc-200 font-semibold' : 'text-zinc-400'}>
+                            {task.priority}
+                          </span>
+                          {task.due_date && (
+                            <>
+                              <span>·</span>
+                              <span>due {task.due_date}</span>
+                            </>
+                          )}
+                          <span>·</span>
+                          <span>{task.id}</span>
+                        </div>
                       </div>
-                    </div>
+
+                      <button
+                        type="button"
+                        disabled={busyId === task.id}
+                        onClick={() => void handleDeleteTask(task.id)}
+                        aria-label={`Delete task ${task.title}`}
+                        className="p-1 text-zinc-600 transition-colors hover:text-zinc-200"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )
+          )}
+
+          {activeTab === 'settings' && (
+            <div className="space-y-6">
+              {/* Live System Prompt Editor (Database-Persisted) */}
+              <section aria-label="Live System Prompt Editor" className="space-y-2.5">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
+                  <span>SYSTEM PROMPT (DB-PERSISTED)</span>
+                  <span className="text-zinc-500">
+                    {state?.isCustomSystemPrompt ? 'CUSTOM' : 'DEFAULT'}
+                  </span>
+                </div>
+
+                <textarea
+                  rows={5}
+                  value={promptDraft}
+                  onChange={(e) => setPromptDraft(e.target.value)}
+                  placeholder="Enter custom system prompt for ZEN..."
+                  className="w-full resize-y border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-400 focus:outline-none"
+                />
+
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-mono text-[10px] uppercase">
+                    <button
+                      type="button"
+                      disabled={promptSaving}
+                      onClick={() => void handleSavePrompt()}
+                      className="inline-flex h-8 items-center gap-1.5 bg-zinc-100 px-3 font-semibold text-black transition-colors hover:bg-white disabled:opacity-40"
+                    >
+                      <Save className="h-3 w-3" />
+                      <span>{promptSaving ? 'SAVING…' : 'SAVE PROMPT'}</span>
+                    </button>
 
                     <button
                       type="button"
-                      disabled={busyId === task.id}
-                      onClick={() => void handleDeleteTask(task.id)}
-                      aria-label={`Delete task ${task.title}`}
-                      className="rounded p-1 text-slate-600 opacity-70 transition-colors hover:bg-slate-800 hover:text-rose-400 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
+                      disabled={promptSaving}
+                      onClick={() => void handleResetPrompt()}
+                      className="inline-flex h-8 items-center gap-1.5 border border-zinc-800 bg-black px-3 text-zinc-400 transition-colors hover:border-zinc-500 hover:text-white disabled:opacity-40"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <RotateCcw className="h-3 w-3" />
+                      <span>RESET DEFAULT</span>
                     </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )
-        ) : filteredMemories.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-slate-800 px-4 py-8 text-center">
-            <p className="text-xs font-medium text-slate-300">No memories matched</p>
-            <p className="mt-1 text-xs text-slate-500">
-              Ask JARVIS to remember a preference or operational fact to populate storage.
-            </p>
-          </div>
-        ) : (
-          <ul className="divide-y divide-slate-800/70">
-            {filteredMemories.map((mem) => {
-              const isNew = highlightedIds.has(mem.id);
-              return (
-                <li
-                  key={mem.id}
-                  className={`group flex items-start gap-3 py-3 transition-colors ${
-                    isNew ? 'bg-emerald-500/8 -mx-2 px-2 rounded-md' : ''
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="mb-1 flex items-center gap-2 font-mono text-[11px] tabular-nums text-slate-500">
-                      <span className="font-medium uppercase text-emerald-400">
-                        {mem.category}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{formatShortDate(mem.created_at)}</span>
-                    </div>
-                    <p className="text-sm leading-relaxed text-slate-200 break-words">
-                      {mem.fact}
-                    </p>
                   </div>
 
+                  {promptFeedback && (
+                    <span className="font-mono text-[10px] tracking-wider text-zinc-300">
+                      {promptFeedback}
+                    </span>
+                  )}
+                </div>
+              </section>
+
+              {/* Frontend Controls (localStorage) */}
+              <section aria-label="Frontend Controls" className="space-y-4">
+                <div className="border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
+                  VOICE &amp; HUD PREFERENCES (LOCAL)
+                </div>
+
+                {/* Voice Picker */}
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="zen-voice-select"
+                    className="block font-mono text-[10px] uppercase tracking-wider text-zinc-400"
+                  >
+                    SYNTHESIS VOICE
+                  </label>
+                  <select
+                    id="zen-voice-select"
+                    value={settings.voiceName}
+                    onChange={(e) => onUpdateSettings({ voiceName: e.target.value })}
+                    className="h-9 w-full border border-zinc-800 bg-zinc-950 px-2.5 font-mono text-xs text-zinc-200 focus:border-zinc-400 focus:outline-none"
+                  >
+                    <option value="">Auto (Default Male/Natural)</option>
+                    {voices.map((v) => (
+                      <option key={`${v.name}-${v.lang}`} value={v.name}>
+                        {v.name} ({v.lang})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Speech Rate */}
+                <div className="space-y-1">
+                  <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    <span>SPEECH RATE</span>
+                    <span className="tabular-nums text-zinc-200">{settings.speechRate.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.6"
+                    max="1.6"
+                    step="0.05"
+                    value={settings.speechRate}
+                    onChange={(e) => onUpdateSettings({ speechRate: parseFloat(e.target.value) })}
+                    className="w-full accent-zinc-200"
+                  />
+                </div>
+
+                {/* Speech Pitch */}
+                <div className="space-y-1">
+                  <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    <span>SPEECH PITCH</span>
+                    <span className="tabular-nums text-zinc-200">{settings.speechPitch.toFixed(2)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.6"
+                    max="1.4"
+                    step="0.05"
+                    value={settings.speechPitch}
+                    onChange={(e) => onUpdateSettings({ speechPitch: parseFloat(e.target.value) })}
+                    className="w-full accent-zinc-200"
+                  />
+                </div>
+
+                {/* Word-by-Word Display Speed */}
+                <div className="space-y-1">
+                  <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    <span>WORD REVEAL SPEED</span>
+                    <span className="tabular-nums text-zinc-200">{settings.wordRevealSpeedMs}ms/word</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="15"
+                    max="150"
+                    step="5"
+                    value={settings.wordRevealSpeedMs}
+                    onChange={(e) =>
+                      onUpdateSettings({ wordRevealSpeedMs: parseInt(e.target.value, 10) })
+                    }
+                    className="w-full accent-zinc-200"
+                  />
+                </div>
+
+                {/* Auto-Speak Toggle */}
+                <div className="flex items-center justify-between border border-zinc-900 bg-zinc-950/60 px-3 py-2.5">
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-300">
+                    AUTO-SPEAK REPLIES
+                  </span>
                   <button
                     type="button"
-                    disabled={busyId === mem.id}
-                    onClick={() => void handleDeleteMemory(mem.id)}
-                    aria-label="Delete memory"
-                    className="rounded p-1 text-slate-600 opacity-70 transition-colors hover:bg-slate-800 hover:text-rose-400 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-cyan-400"
+                    onClick={() => onUpdateSettings({ autoSpeak: !settings.autoSpeak })}
+                    className={`border px-3 py-1 font-mono text-[10px] uppercase transition-colors ${
+                      settings.autoSpeak
+                        ? 'border-zinc-300 bg-zinc-100 text-black font-semibold'
+                        : 'border-zinc-700 bg-black text-zinc-400'
+                    }`}
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    {settings.autoSpeak ? 'ON' : 'OFF'}
                   </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+                </div>
 
-      {/* Adapter Footer Info */}
-      <div className="shrink-0 border-t border-slate-800/80 px-4 py-2.5 font-mono text-[10px] text-slate-500 flex items-center justify-between gap-2">
-        <span className="truncate">
-          STORE: {state?.meta.storage ?? 'in-memory'}
-        </span>
-        <span className="tabular-nums shrink-0">
-          {state?.meta.syncedAt ? `SYNCED ${formatShortDate(state.meta.syncedAt)}` : 'STANDBY'}
-        </span>
-      </div>
-    </aside>
+                {/* Default View Mode */}
+                <div className="flex items-center justify-between border border-zinc-900 bg-zinc-950/60 px-3 py-2.5">
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-300">
+                    DEFAULT VIEW MODE
+                  </span>
+                  <div className="flex items-center gap-1 font-mono text-[10px] uppercase">
+                    {(['hud', 'conversation'] as ViewMode[]).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => onUpdateSettings({ defaultViewMode: mode })}
+                        className={`border px-2.5 py-1 transition-colors ${
+                          settings.defaultViewMode === mode
+                            ? 'border-zinc-300 bg-zinc-100 text-black font-semibold'
+                            : 'border-zinc-800 bg-black text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {mode === 'hud' ? 'CLEAN HUD' : 'CONVERSATION'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="shrink-0 border-t border-zinc-900 px-4 py-2 font-mono text-[10px] text-zinc-600 flex items-center justify-between">
+          <span>STORE: {state?.meta.storage ?? 'in-memory'}</span>
+          <span className="tabular-nums">
+            {state?.meta.syncedAt ? `SYNC ${formatShortDate(state.meta.syncedAt)}` : 'STANDBY'}
+          </span>
+        </div>
+      </aside>
+    </div>
   );
 }
