@@ -81,11 +81,15 @@ function formatMemoryLine(m) {
 }
 
 function buildSystemInstruction(state = {}) {
-  const nowIst = new Date().toLocaleString('en-IN', {
+  const now = new Date();
+  const nowIst = now.toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
     dateStyle: 'full',
     timeStyle: 'short',
   });
+  const istWall = new Date(now.getTime() + 5.5 * 60 * 60 * 1000)
+    .toISOString()
+    .replace('Z', '+05:30');
 
   const allMemories = Array.isArray(state?.memories) ? state.memories : [];
 
@@ -116,7 +120,7 @@ function buildSystemInstruction(state = {}) {
 
   return [
     customOrDefaultPrompt,
-    `Current local time in Chennai, India: ${nowIst} IST.`,
+    `Current local time in Chennai, India (IST): ${nowIst} IST (ISO: ${istWall}).`,
     'Behavior Rules:',
     '- Always address the user naturally according to the Core System Memory & User Profile below.',
     '- Active Context Awareness: Treat the Saved Database Memories and Pending Tasks below as ambient background awareness of K\'s ongoing projects, architectural decisions, contacts, preferences, and constraints. Naturally tailor your answers, references, and tool decisions around what is happening in K\'s world—never robotically say "According to my memory..." or "Based on your stored memories...".',
@@ -128,12 +132,13 @@ function buildSystemInstruction(state = {}) {
     '- ONLY call create_task when explicitly asked to add a task, reminder, or to-do.',
     '- ONLY call complete_task when explicitly asked to mark a task done.',
     '- ONLY call get_briefing when asked for a status briefing, schedule, or pending tasks.',
+    '- Scheduled Reminders & Alarms (IST / Asia/Kolkata): Use create_reminder when K asks to be reminded, woken up, or called at a specific time or duration (convert relative/local times to ISO-8601 with +05:30 offset using the current IST ISO timestamp above; set recurrence to "daily" or "weekdays" when requested). Use list_reminders to check upcoming reminders and cancel_reminder to cancel one.',
     '- Guest Call Protocol (whenever K asks to call, ring, or reach out to someone):',
     '  1. Check Memory First: Scan the Saved Database Memories and Core System Memory below for that person\'s email address. If found, pass it straight into initiate_guest_call immediately without asking K.',
     '  2. Ask for Email If Missing: If no email address exists in memory for that person, do NOT guess or fail—ask K directly in one short spoken sentence (e.g., "I don\'t have Rahul\'s email yet—what\'s his Gmail ID?") and hold the pending call objective in conversation context.',
     '  3. Save & Dispatch Immediately: As soon as K provides the email ID in the next turn, automatically call save_memory with "<recipient_name>\'s email is <email>" (category "personal") AND immediately invoke initiate_guest_call with the original objective in the same turn so K never has to repeat the command.',
     systemMemories ? `\nCore System Memory & Operator Identity:\n${systemMemories}` : '',
-    userMemories ? `\nSaved Database Memories:\n${userMemories}` : '',
+    userMemories ? `\n[GLOBAL STORED MEMORIES & CONTEXT]\n${userMemories}` : '',
     pendingTasks ? `\nPending Tasks:\n${pendingTasks}` : '',
   ]
     .filter(Boolean)
@@ -146,7 +151,7 @@ function classifyQueryIntent(userMessage) {
   if (/\b(use gemini|test gemini|via gemini|with gemini)\b/.test(msg)) return 'force-gemini';
 
   const needsLiveOrStateTool =
-    /\b(weather|temperature|rain|forecast|news|headlines|happening|latest|today|wiki|wikipedia|who is|what is|define|remember|save|memory|task|todo|to-do|remind|briefing|schedule|complete|done|call|ring|email|gmail|invite)\b/.test(
+    /\b(weather|temperature|rain|forecast|news|headlines|happening|latest|today|wiki|wikipedia|who is|what is|define|remember|save|memory|task|todo|to-do|remind|reminder|alarm|wake me|alert|briefing|schedule|complete|done|call|ring|email|gmail|invite)\b/.test(
       msg
     ) || msg.includes('@');
 
@@ -448,6 +453,7 @@ export async function extractValuableMemories({
 }
 
 async function distillAndPersistMemories({ userMessage, assistantReply, existingMemories }) {
+  const saved = [];
   try {
     const facts = await extractValuableMemories({
       userMessage,
@@ -455,11 +461,16 @@ async function distillAndPersistMemories({ userMessage, assistantReply, existing
       existingMemories,
     });
     for (const item of facts) {
-      await storageService.addMemory(item);
+      const inserted = await storageService.addMemory({
+        ...item,
+        importance: item.category === 'personal' || item.category === 'work' ? 2 : 1,
+      });
+      if (inserted) saved.push(inserted);
     }
-  } catch {
-    // Background distillation must never disrupt the primary turn
+  } catch (err) {
+    console.warn('Memory distillation warning:', err instanceof Error ? err.message : err);
   }
+  return saved;
 }
 
 export async function processAgentTurn({ message, history = [], state = {} }) {
@@ -531,8 +542,8 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
 
       const allLogs = [routerTelemetryLog, ...turnToolLogs];
 
-      // Background post-turn implicit memory distiller (non-blocking)
-      void distillAndPersistMemories({
+      // AWAIT post-turn memory extraction & Supabase INSERT before returning HTTP response
+      const distilledMemories = await distillAndPersistMemories({
         userMessage: cleanMessage,
         assistantReply: reply,
         existingMemories: effectiveState?.memories || [],
@@ -543,6 +554,7 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
         toolLogs: allLogs,
         tool_logs: allLogs,
         brain: brainTag,
+        distilledMemories,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -666,18 +678,35 @@ export async function processGuestCallTurn({ room, guestMessage }) {
     };
   }
 
+  const transcriptArray = Array.isArray(room?.messages)
+    ? room.messages
+    : Array.isArray(room?.transcript)
+      ? room.transcript
+      : [];
+
+  const guestTurnCount = transcriptArray.filter((t) => t.role !== 'assistant').length;
+
   const systemInstruction = [
     'You are ZEN, a natural, polite, conversational AI voice assistant speaking on a live voice call on behalf of K.',
     `You are speaking directly with ${room.recipientName}.`,
-    `Call Objective: ${room.objective}`,
-    'Strict Rules:',
-    '- Stay strictly focused on the Call Objective above. Never expose or reference K\'s private database memories, tasks, or personal data.',
-    '- Speak naturally in 1 to 2 short plain-text sentences suitable for spoken voice synthesis (no markdown, no asterisks, no bullet points).',
-    '- Ask the question or deliver the message clearly. If the guest\'s answer is ambiguous or incomplete, ask one brief, polite clarifying follow-up.',
-    '- Once the Call Objective is clearly resolved/confirmed OR the guest says goodbye, confirm their response warmly and append [END_CALL] at the very end of your reply.',
+    `Call Purpose from K: ${room.purpose || room.objective}`,
+    `Current Guest Turn Number: ${guestTurnCount}`,
+    'Strict Anti-Loop Conversation Rules:',
+    '1. The opening greeting and purpose were ALREADY spoken in Turn 1 (see message history). NEVER greet again or repeat a question already present in the message history.',
+    '2. Never expose or reference K\'s private database memories, tasks, or personal data.',
+    '3. Ask at most ONE focused follow-up question ONLY if the guest\'s answer/availability is still unclear or incomplete.',
+    '4. As soon as the guest gives a clear answer, confirmation, or availability (or says goodbye), warmly confirm their response has been recorded for K, offer a brief closing, and append [END_CALL] at the very end of your reply.',
+    '5. Keep replies to 1-2 short plain-text sentences suitable for spoken voice synthesis (no markdown, no asterisks).',
   ].join('\n');
 
-  const history = (Array.isArray(room?.transcript) ? room.transcript : []).map((t) => ({
+  const historySource =
+    transcriptArray.length > 0 &&
+    transcriptArray[transcriptArray.length - 1]?.role !== 'assistant' &&
+    String(transcriptArray[transcriptArray.length - 1]?.content || '').trim() === cleanMessage
+      ? transcriptArray.slice(0, -1)
+      : transcriptArray;
+
+  const history = historySource.map((t) => ({
     role: t.role === 'assistant' ? 'assistant' : 'user',
     content: String(t.content || ''),
   }));

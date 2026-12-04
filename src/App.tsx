@@ -1,26 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createClient } from '@supabase/supabase-js';
 import { AuthGate } from './components/AuthGate';
 import { CommandConsole } from './components/CommandConsole';
 import { DataDrawer } from './components/DataDrawer';
 import { GuestCallView } from './components/GuestCallView';
+import { IncomingCallOverlay } from './components/IncomingCallOverlay';
 import { TopTelemetryBar } from './components/TopTelemetryBar';
 import {
   authenticatePasscode,
   deleteMemoryApi,
   deleteTaskApi,
   fetchAuthStatus,
+  fetchLatestCallRoom,
   fetchState,
   logoutSession,
   resetSystemPromptApi,
+  saveSettingsApi,
   saveSystemPromptApi,
   sendAgentMessage,
   setupInitialPasscode,
+  testMacrodroidRingApi,
   toggleTaskStatusApi,
   triggerHudBriefing,
 } from './services/apiClient';
-import { ZenVoiceEngine } from './services/voiceEngine';
+import { ZenVoiceEngine, resolveConsistentMaleVoice } from './services/voiceEngine';
 import type {
   AuthStatusResponse,
+  CallRoomSnapshot,
   ChatMessage,
   FrontendSettings,
   StateSnapshot,
@@ -30,6 +36,7 @@ import type {
 
 const SESSION_TOKEN_KEY = 'zen_session_token';
 const SETTINGS_STORAGE_KEY = 'zen_frontend_settings';
+const PREFS_COOKIE_NAME = 'zen_prefs';
 
 function isLongExplanation(text: string): boolean {
   const clean = text.trim();
@@ -42,38 +49,76 @@ function isLongExplanation(text: string): boolean {
 
 const DEFAULT_SETTINGS: FrontendSettings = {
   voiceName: '',
-  speechRate: 1.03,
-  speechPitch: 0.92,
+  speechRate: 1.04,
+  speechPitch: 0.95,
   autoSpeak: true,
   wordRevealSpeedMs: 45,
   defaultViewMode: 'hud',
+  silenceTimeoutMs: 1800,
+  macrodroidWebhookUrl: '',
+  reminderLeadSeconds: 15,
 };
 
-function loadStoredToken(): string | null {
+function readPrefsCookie(): Partial<FrontendSettings> | null {
   try {
-    return window.localStorage.getItem(SESSION_TOKEN_KEY);
+    const match = document.cookie
+      .split('; ')
+      .find((row) => row.startsWith(`${PREFS_COOKIE_NAME}=`));
+    if (!match) return null;
+    return JSON.parse(decodeURIComponent(match.split('=').slice(1).join('=')));
   } catch {
     return null;
   }
 }
 
+function persistClientSettings(next: FrontendSettings) {
+  try {
+    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  try {
+    const encoded = encodeURIComponent(JSON.stringify(next));
+    document.cookie = `${PREFS_COOKIE_NAME}=${encoded}; Path=/; Max-Age=31536000; SameSite=Lax`;
+  } catch {
+    // Ignore cookie errors
+  }
+}
+
+function normalizeSettings(raw: Partial<FrontendSettings> | null | undefined): FrontendSettings {
+  if (!raw || typeof raw !== 'object') return DEFAULT_SETTINGS;
+  return {
+    voiceName: typeof raw.voiceName === 'string' ? raw.voiceName : DEFAULT_SETTINGS.voiceName,
+    speechRate: typeof raw.speechRate === 'number' ? raw.speechRate : DEFAULT_SETTINGS.speechRate,
+    speechPitch: typeof raw.speechPitch === 'number' ? raw.speechPitch : DEFAULT_SETTINGS.speechPitch,
+    autoSpeak: typeof raw.autoSpeak === 'boolean' ? raw.autoSpeak : DEFAULT_SETTINGS.autoSpeak,
+    wordRevealSpeedMs:
+      typeof raw.wordRevealSpeedMs === 'number'
+        ? raw.wordRevealSpeedMs
+        : DEFAULT_SETTINGS.wordRevealSpeedMs,
+    defaultViewMode: raw.defaultViewMode === 'conversation' ? 'conversation' : 'hud',
+    silenceTimeoutMs:
+      typeof raw.silenceTimeoutMs === 'number'
+        ? Math.min(5000, Math.max(600, raw.silenceTimeoutMs))
+        : DEFAULT_SETTINGS.silenceTimeoutMs,
+    macrodroidWebhookUrl:
+      typeof raw.macrodroidWebhookUrl === 'string'
+        ? raw.macrodroidWebhookUrl
+        : DEFAULT_SETTINGS.macrodroidWebhookUrl,
+    reminderLeadSeconds:
+      typeof raw.reminderLeadSeconds === 'number'
+        ? raw.reminderLeadSeconds
+        : DEFAULT_SETTINGS.reminderLeadSeconds,
+  };
+}
+
 function loadStoredSettings(): FrontendSettings {
   try {
+    const cookiePrefs = readPrefsCookie();
+    if (cookiePrefs) return normalizeSettings(cookiePrefs);
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw);
-    return {
-      voiceName: typeof parsed.voiceName === 'string' ? parsed.voiceName : DEFAULT_SETTINGS.voiceName,
-      speechRate: typeof parsed.speechRate === 'number' ? parsed.speechRate : DEFAULT_SETTINGS.speechRate,
-      speechPitch: typeof parsed.speechPitch === 'number' ? parsed.speechPitch : DEFAULT_SETTINGS.speechPitch,
-      autoSpeak: typeof parsed.autoSpeak === 'boolean' ? parsed.autoSpeak : DEFAULT_SETTINGS.autoSpeak,
-      wordRevealSpeedMs:
-        typeof parsed.wordRevealSpeedMs === 'number'
-          ? parsed.wordRevealSpeedMs
-          : DEFAULT_SETTINGS.wordRevealSpeedMs,
-      defaultViewMode:
-        parsed.defaultViewMode === 'conversation' ? 'conversation' : 'hud',
-    };
+    return normalizeSettings(JSON.parse(raw));
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -92,6 +137,14 @@ export default function App() {
   return <OperatorHud />;
 }
 
+function loadStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
 function OperatorHud() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [isLoadingStatus, setIsLoadingStatus] = useState(true);
@@ -100,6 +153,15 @@ function OperatorHud() {
   const [settings, setSettings] = useState<FrontendSettings>(() => loadStoredSettings());
   const [viewMode, setViewMode] = useState<ViewMode>(() => loadStoredSettings().defaultViewMode);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+
+  const [incomingCallTopic, setIncomingCallTopic] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('incoming_call') === '1') {
+      return params.get('topic')?.trim() || 'Scheduled Briefing';
+    }
+    return null;
+  });
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isSending, setIsSending] = useState(false);
@@ -137,6 +199,9 @@ function OperatorHud() {
   isMutedRef.current = isVoiceMuted;
   const autoSpeakRef = useRef(settings.autoSpeak);
   autoSpeakRef.current = settings.autoSpeak;
+  const lastCallSigRef = useRef<string | null>(null);
+  const callInitializedRef = useRef(false);
+  const settingsSaveTimerRef = useRef<number | null>(null);
 
   const loadAuthStatus = useCallback(async () => {
     setIsLoadingStatus(true);
@@ -166,6 +231,7 @@ function OperatorHud() {
       voiceName: settings.voiceName,
       rate: settings.speechRate !== DEFAULT_SETTINGS.speechRate ? settings.speechRate : undefined,
       pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
+      silenceTimeoutMs: settings.silenceTimeoutMs,
     });
     voiceEngineRef.current = engine;
 
@@ -179,12 +245,9 @@ function OperatorHud() {
       voiceName: settings.voiceName,
       rate: settings.speechRate !== DEFAULT_SETTINGS.speechRate ? settings.speechRate : undefined,
       pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
+      silenceTimeoutMs: settings.silenceTimeoutMs,
     });
-    try {
-      window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
-    } catch {
-      // Ignore storage quota errors
-    }
+    persistClientSettings(settings);
   }, [settings]);
 
   useEffect(() => {
@@ -218,6 +281,13 @@ function OperatorHud() {
       try {
         const snapshot = await fetchState(activeToken);
         setStateSnapshot(snapshot);
+        if (snapshot.settings) {
+          setSettings((prev) => {
+            const merged = normalizeSettings({ ...prev, ...snapshot.settings });
+            persistClientSettings(merged);
+            return merged;
+          });
+        }
         if (newlyCreatedIds && newlyCreatedIds.length > 0) {
           highlightNewRecords(newlyCreatedIds);
         }
@@ -357,10 +427,19 @@ function OperatorHud() {
           if (memObj?.id) createdIds.push(memObj.id);
         }
 
+        if (response.distilledMemories && response.distilledMemories.length > 0) {
+          for (const m of response.distilledMemories) {
+            if (m?.id) createdIds.push(m.id);
+          }
+        }
+
         if (response.state) {
           setStateSnapshot(response.state);
           highlightNewRecords(createdIds);
-        } else if (logs.some((l) => l.tool !== 'brain_router')) {
+        } else if (
+          logs.some((l) => l.tool !== 'brain_router') ||
+          (response.distilledMemories && response.distilledMemories.length > 0)
+        ) {
           await refreshState(sessionToken, createdIds);
         }
       } catch (err) {
@@ -451,9 +530,175 @@ function OperatorHud() {
     await refreshState();
   }
 
-  function handleUpdateSettings(patch: Partial<FrontendSettings>) {
-    setSettings((prev) => ({ ...prev, ...patch }));
+  async function handleTestMacrodroidRing(webhookUrl?: string) {
+    if (!sessionToken) return;
+    await testMacrodroidRingApi(sessionToken, webhookUrl);
   }
+
+  function clearIncomingCallUrl() {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('incoming_call');
+      url.searchParams.delete('topic');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {
+      // Ignore
+    }
+  }
+
+  function handleAnswerIncomingCall() {
+    const topic = incomingCallTopic || 'Scheduled Briefing';
+    setIncomingCallTopic(null);
+    clearIncomingCallUrl();
+    void resolveConsistentMaleVoice();
+
+    const briefingText = `K, this is your scheduled call regarding: ${topic}. I am listening whenever you are ready.`;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `msg_incoming_${Date.now()}`,
+        role: 'assistant',
+        source: 'system',
+        timestamp: new Date().toISOString(),
+        content: briefingText,
+      },
+    ]);
+
+    void voiceEngineRef.current?.armWakeMode(true);
+    voiceEngineRef.current?.speak(briefingText, isMutedRef.current, true);
+  }
+
+  function handleDismissIncomingCall() {
+    setIncomingCallTopic(null);
+    clearIncomingCallUrl();
+  }
+
+  function handleUpdateSettings(patch: Partial<FrontendSettings>) {
+    setSettings((prev) => {
+      const next = normalizeSettings({ ...prev, ...patch });
+      persistClientSettings(next);
+      if (sessionToken) {
+        if (settingsSaveTimerRef.current) window.clearTimeout(settingsSaveTimerRef.current);
+        settingsSaveTimerRef.current = window.setTimeout(() => {
+          void saveSettingsApi(sessionToken, next).catch(() => {});
+        }, 300);
+      }
+      return next;
+    });
+  }
+
+  const handleCallRoomUpdate = useCallback(
+    (call: CallRoomSnapshot | null) => {
+      if (!call) return;
+      const msgCount = Array.isArray(call.messages) ? call.messages.length : 0;
+      const sig = `${call.room_id}:${call.status}:${msgCount}`;
+
+      if (!callInitializedRef.current) {
+        callInitializedRef.current = true;
+        lastCallSigRef.current = sig;
+        return;
+      }
+
+      if (sig === lastCallSigRef.current) return;
+      lastCallSigRef.current = sig;
+
+      const lastMsg = msgCount > 0 ? call.messages[msgCount - 1] : null;
+      let alertText = '';
+
+      if (call.status === 'replied' && lastMsg?.role === 'guest') {
+        alertText = `Update from your call room: ${call.recipientName} replied: "${lastMsg.content}"`;
+      } else if (call.status === 'completed') {
+        alertText = call.summary
+          ? `Call room update: ${call.summary}`
+          : `Call room update: Call with ${call.recipientName} has concluded.`;
+      }
+
+      if (!alertText) return;
+
+      const alertMsg: ChatMessage = {
+        id: `msg_call_${Date.now()}`,
+        role: 'assistant',
+        source: 'system',
+        timestamp: new Date().toISOString(),
+        content: alertText,
+      };
+      setMessages((prev) => [...prev, alertMsg]);
+
+      const shouldMute = isMutedRef.current || !autoSpeakRef.current;
+      voiceEngineRef.current?.speak(alertText, shouldMute);
+
+      if (call.status === 'completed') {
+        void refreshState();
+      }
+    },
+    [refreshState],
+  );
+
+  // Instant Guest Call Room Sync: Supabase Realtime + 3-second polling fallback
+  useEffect(() => {
+    if (!sessionToken) return;
+
+    let cancelled = false;
+    const pollLatest = async () => {
+      try {
+        const res = await fetchLatestCallRoom(sessionToken);
+        if (!cancelled) handleCallRoomUpdate(res.call);
+      } catch {
+        // Ignore transient polling errors
+      }
+    };
+
+    void pollLatest();
+    const pollTimer = window.setInterval(() => {
+      void pollLatest();
+    }, 3000);
+
+    let realtimeClient: ReturnType<typeof createClient> | null = null;
+    let channel: any = null;
+
+    if (authStatus?.realtime?.supabaseUrl && authStatus?.realtime?.supabaseAnonKey) {
+      try {
+        realtimeClient = createClient(
+          authStatus.realtime.supabaseUrl,
+          authStatus.realtime.supabaseAnonKey,
+          { auth: { persistSession: false } },
+        );
+        channel = realtimeClient
+          .channel('zen-call-rooms-hud')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'zen_call_rooms' },
+            (payload: any) => {
+              const row = payload?.new;
+              if (!row?.room_id) return;
+              const messagesList = Array.isArray(row.messages) ? row.messages : [];
+              handleCallRoomUpdate({
+                id: row.room_id,
+                room_id: row.room_id,
+                recipientName: row.recipient_name || 'Guest',
+                recipientEmail: row.recipient_email || '',
+                purpose: row.purpose || '',
+                status: row.status || 'active',
+                messages: messagesList,
+                summary: row.summary || null,
+                updatedAt: row.updated_at || null,
+              });
+            },
+          )
+          .subscribe();
+      } catch {
+        // Fallback polling remains active
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(pollTimer);
+      if (channel && realtimeClient) {
+        void realtimeClient.removeChannel(channel);
+      }
+    };
+  }, [sessionToken, authStatus?.realtime, handleCallRoomUpdate]);
 
   const isUnlocked = Boolean(sessionToken);
   const brainLabel = authStatus?.telemetry.brain ?? 'STANDBY';
@@ -516,7 +761,9 @@ function OperatorHud() {
             error={stateError}
             highlightedIds={highlightedIds}
             settings={settings}
+            appUrl={authStatus?.appUrl}
             onUpdateSettings={handleUpdateSettings}
+            onTestMacrodroidRing={handleTestMacrodroidRing}
             onSaveSystemPrompt={handleSaveSystemPrompt}
             onResetSystemPrompt={handleResetSystemPrompt}
             onRefresh={() => void refreshState()}
@@ -524,6 +771,14 @@ function OperatorHud() {
             onDeleteTask={handleDeleteTask}
             onDeleteMemory={handleDeleteMemory}
           />
+
+          {incomingCallTopic && (
+            <IncomingCallOverlay
+              topic={incomingCallTopic}
+              onAnswer={handleAnswerIncomingCall}
+              onDismiss={handleDismissIncomingCall}
+            />
+          )}
         </>
       )}
     </div>

@@ -147,6 +147,19 @@ export async function resolveConsistentMaleVoice(
     });
   }
 
+  const isAndroid =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+
+  if (isAndroid) {
+    const gbVoice = voices.find((v) => /^en[-_]GB$/i.test(v.lang)) || null;
+    return {
+      voice: gbVoice,
+      lang: 'en-GB',
+      pitch: 1.0,
+      rate: 1.02,
+    };
+  }
+
   const voice = pickZenVoice(voices, customVoiceName);
   const timbre = computeTimbreProfile(voice);
   return {
@@ -433,11 +446,11 @@ export class ZenVoiceEngine {
   private clapLevel = 0;
   private clapCount = 0;
 
-  // Speech capture & 600ms debounce state
+  // Speech capture & configurable silence debounce state
   private committedBuffer = '';
   private latestLiveText = '';
   private silenceTimer: number | null = null;
-  private readonly silenceDelayMs = 600;
+  private silenceDelayMs = 1800;
   private watchdogTimer: number | null = null;
   private visibilityHandler: (() => void) | null = null;
 
@@ -888,7 +901,12 @@ export class ZenVoiceEngine {
     this.wakeForCommand();
   }
 
-  public updateVoiceSettings(opts: { voiceName?: string; rate?: number; pitch?: number }) {
+  public updateVoiceSettings(opts: {
+    voiceName?: string;
+    rate?: number;
+    pitch?: number;
+    silenceTimeoutMs?: number;
+  }) {
     if (typeof opts.voiceName === 'string') {
       this.customVoiceName = opts.voiceName;
     }
@@ -897,6 +915,9 @@ export class ZenVoiceEngine {
     }
     if (typeof opts.pitch === 'number' && Number.isFinite(opts.pitch)) {
       this.speechPitch = Math.min(2, Math.max(0.5, opts.pitch));
+    }
+    if (typeof opts.silenceTimeoutMs === 'number' && Number.isFinite(opts.silenceTimeoutMs)) {
+      this.silenceDelayMs = Math.min(5000, Math.max(600, opts.silenceTimeoutMs));
     }
   }
 

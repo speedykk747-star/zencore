@@ -10,6 +10,9 @@ export interface FrontendSettings {
   autoSpeak: boolean;
   wordRevealSpeedMs: number;
   defaultViewMode: ViewMode;
+  silenceTimeoutMs: number;
+  macrodroidWebhookUrl?: string;
+  reminderLeadSeconds?: number;
 }
 
 export interface TaskItem {
@@ -25,6 +28,8 @@ export interface MemoryItem {
   id: string;
   category: MemoryCategory;
   fact: string;
+  content?: string;
+  importance?: number;
   created_at: string;
   locked?: boolean;
 }
@@ -40,6 +45,7 @@ export interface StateStats {
 export interface StateSnapshot {
   tasks: TaskItem[];
   memories: MemoryItem[];
+  settings?: Partial<FrontendSettings>;
   systemPrompt?: string;
   isCustomSystemPrompt?: boolean;
   defaultSystemPrompt?: string;
@@ -49,6 +55,24 @@ export interface StateSnapshot {
     dbConfigured: boolean;
     syncedAt: string;
   };
+}
+
+export interface CallRoomMessage {
+  role: 'assistant' | 'guest';
+  content: string;
+  timestamp: string;
+}
+
+export interface CallRoomSnapshot {
+  id: string;
+  room_id: string;
+  recipientName: string;
+  recipientEmail: string;
+  purpose: string;
+  status: 'ringing' | 'active' | 'replied' | 'completed' | 'expired';
+  messages: CallRoomMessage[];
+  summary: string | null;
+  updatedAt: string | null;
 }
 
 export interface SystemPromptResponse {
@@ -86,6 +110,11 @@ export interface AuthStatusResponse {
     brain: string;
     storage: string;
   };
+  appUrl?: string;
+  realtime?: {
+    supabaseUrl: string;
+    supabaseAnonKey: string;
+  } | null;
   tools: Array<{
     name: string;
     description: string;
@@ -104,6 +133,7 @@ export interface AgentResponse {
   tool_logs: ToolLog[];
   toolLogs?: ToolLog[];
   brain?: string;
+  distilledMemories?: MemoryItem[];
   timestamp?: string;
   meta?: {
     brain: string;

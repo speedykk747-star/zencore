@@ -4,20 +4,40 @@ import { createClient } from '@supabase/supabase-js';
 const VALID_PRIORITIES = new Set(['high', 'medium', 'low']);
 const VALID_CATEGORIES = new Set(['preferences', 'work', 'personal', 'system', 'general']);
 
-const dbUrl = process.env.DB_URL?.trim();
-const dbKey = process.env.DB_SERVICE_KEY?.trim();
+const dbUrl = (process.env.DB_URL || '').trim();
+const dbKey = (process.env.DB_SERVICE_KEY || '').trim();
+const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+
 const isSupabaseEnabled = Boolean(
   dbUrl && dbKey && dbUrl.startsWith('http') && !dbKey.startsWith('stub')
 );
+
+if (!isSupabaseEnabled) {
+  console.error(
+    '[ZEN Storage] CRITICAL: DB_URL and DB_SERVICE_KEY are required. Persistent cloud storage is unavailable.'
+  );
+}
 
 const supabase = isSupabaseEnabled
   ? createClient(dbUrl, dbKey, { auth: { persistSession: false } })
   : null;
 
+function requireSupabase() {
+  if (!supabase) {
+    throw new Error(
+      'Supabase database is not configured. Set DB_URL and DB_SERVICE_KEY in environment variables.'
+    );
+  }
+  return supabase;
+}
+
 const CORE_PERSONA_MEMORY = {
   id: 'sys_persona_core',
   category: 'system',
   fact: 'PERSONA: Your name is ZEN. Address the user as K. You are calm, sharp, dryly witty, fiercely loyal, and concise. Keep replies crisp (1-3 short plain-text sentences without markdown bullets or asterisks so voice synthesis sounds natural), and act like a sharp co-pilot rather than a robotic form-filler.',
+  content:
+    'PERSONA: Your name is ZEN. Address the user as K. You are calm, sharp, dryly witty, fiercely loyal, and concise. Keep replies crisp (1-3 short plain-text sentences without markdown bullets or asterisks so voice synthesis sounds natural), and act like a sharp co-pilot rather than a robotic form-filler.',
+  importance: 10,
   created_at: '2026-01-01T00:00:00.000Z',
   locked: true,
 };
@@ -25,49 +45,48 @@ const CORE_PERSONA_MEMORY = {
 export const DEFAULT_SYSTEM_PROMPT =
   'You are ZEN, a sharp, ultra-fast, loyal personal AI assistant built for K.';
 
-const SYSTEM_PROMPT_RECORD_ID = 'sys_custom_prompt';
-const CLAIMED_PASSCODE_RECORD_ID = 'sys_claimed_passcode';
-const CALL_ROOM_ID_PREFIX = 'sys_call_';
-const INTERNAL_SYSTEM_IDS = new Set([SYSTEM_PROMPT_RECORD_ID, CLAIMED_PASSCODE_RECORD_ID]);
-const CALL_ROOM_TTL_MS = 30 * 60 * 1000; // 30 minutes
-
-const memoryStore = {
-  tasks: [],
-  memories: [CORE_PERSONA_MEMORY],
-  claimedPasscodeHash: null,
-  customSystemPrompt: null,
-  callRooms: new Map(),
+export const DEFAULT_ZEN_SETTINGS = {
+  silenceTimeoutMs: 1800,
+  autoSpeak: true,
+  wordRevealSpeedMs: 45,
+  defaultViewMode: 'hud',
+  speechRate: 1.04,
+  speechPitch: 0.95,
+  voiceName: '',
+  macrodroidWebhookUrl: '',
+  reminderLeadSeconds: 15,
 };
 
-function isInternalSystemRecord(id) {
-  return INTERNAL_SYSTEM_IDS.has(id) || String(id || '').startsWith(CALL_ROOM_ID_PREFIX);
-}
+const CALL_ROOM_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 export function getStorageMode() {
-  return supabase ? 'supabase' : 'in-memory';
+  return supabase ? 'supabase' : 'unconfigured';
 }
 
+export function getPublicRealtimeConfig() {
+  if (!isSupabaseEnabled || !anonKey) return null;
+  return {
+    supabaseUrl: dbUrl,
+    supabaseAnonKey: anonKey,
+  };
+}
+
+// --- Tasks ---
+
 export async function getTasks() {
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('tasks')
-        .select('*')
-        .order('created_at', { ascending: false });
-      if (error) {
-        console.error('Supabase getTasks error:', error);
-        return [];
-      }
-      return data ?? [];
-    } catch (err) {
-      console.error('Unexpected getTasks crash:', err);
-      return [];
-    }
+  const db = requireSupabase();
+  const { data, error } = await db
+    .from('tasks')
+    .select('*')
+    .order('created_at', { ascending: false });
+  if (error) {
+    throw new Error(`Supabase getTasks failed: ${error.message}`);
   }
-  return [...memoryStore.tasks];
+  return data ?? [];
 }
 
 export async function addTask({ title, priority = 'medium', due_date = null }) {
+  const db = requireSupabase();
   const cleanTitle = String(title ?? '').trim().slice(0, 240);
   if (!cleanTitle) throw new Error('Task title is required.');
 
@@ -84,180 +103,176 @@ export async function addTask({ title, priority = 'medium', due_date = null }) {
     created_at: new Date().toISOString(),
   };
 
-  if (supabase) {
-    const { data, error } = await supabase
-      .from('tasks')
-      .insert(record)
-      .select()
-      .single();
-    if (error) throw new Error(`Supabase addTask failed: ${error.message}`);
-    return data;
-  }
-
-  memoryStore.tasks.unshift(record);
-  return record;
+  const { data, error } = await db.from('tasks').insert(record).select().single();
+  if (error) throw new Error(`Supabase addTask failed: ${error.message}`);
+  return data;
 }
 
 export async function updateTaskStatus(taskId, status) {
+  const db = requireSupabase();
   const cleanId = String(taskId ?? '').trim();
   const safeStatus = status === 'completed' ? 'completed' : 'pending';
 
-  if (supabase) {
-    const { data, error } = await supabase
-      .from('tasks')
-      .update({ status: safeStatus })
-      .eq('id', cleanId)
-      .select()
-      .single();
-    if (error) {
-      if (error.code === 'PGRST116') return null;
-      throw new Error(`Supabase updateTaskStatus failed: ${error.message}`);
-    }
-    return data;
+  const { data, error } = await db
+    .from('tasks')
+    .update({ status: safeStatus })
+    .eq('id', cleanId)
+    .select()
+    .single();
+  if (error) {
+    if (error.code === 'PGRST116') return null;
+    throw new Error(`Supabase updateTaskStatus failed: ${error.message}`);
   }
-
-  const target = memoryStore.tasks.find((t) => t.id === cleanId);
-  if (!target) return null;
-  target.status = safeStatus;
-  return { ...target };
+  return data;
 }
 
 export async function deleteTask(taskId) {
+  const db = requireSupabase();
   const cleanId = String(taskId ?? '').trim();
 
-  if (supabase) {
-    const { error, count } = await supabase
-      .from('tasks')
-      .delete({ count: 'exact' })
-      .eq('id', cleanId);
-    if (error) throw new Error(`Supabase deleteTask failed: ${error.message}`);
-    return (count ?? 0) > 0;
-  }
+  const { error, count } = await db
+    .from('tasks')
+    .delete({ count: 'exact' })
+    .eq('id', cleanId);
+  if (error) throw new Error(`Supabase deleteTask failed: ${error.message}`);
+  return (count ?? 0) > 0;
+}
 
-  const index = memoryStore.tasks.findIndex((t) => t.id === cleanId);
-  if (index === -1) return false;
-  memoryStore.tasks.splice(index, 1);
-  return true;
+// --- Global Memories (`zen_memories`) ---
+
+function mapMemoryRow(row) {
+  if (!row) return null;
+  const text = row.content ?? row.fact ?? '';
+  return {
+    id: row.id,
+    category: row.category || 'general',
+    fact: text,
+    content: text,
+    importance: typeof row.importance === 'number' ? row.importance : 1,
+    created_at: row.created_at || new Date().toISOString(),
+    locked: row.category === 'system',
+  };
 }
 
 export async function getMemories() {
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('memories')
-        .select('*')
-        .order('created_at', { ascending: false });
+  const db = requireSupabase();
+  const { data, error } = await db
+    .from('zen_memories')
+    .select('*')
+    .order('importance', { ascending: false })
+    .order('created_at', { ascending: false })
+    .limit(60);
 
-      if (error) {
-        console.error('Supabase getMemories error:', error);
-        return [CORE_PERSONA_MEMORY];
-      }
-
-      const rows = (data ?? []).filter((m) => !isInternalSystemRecord(m.id));
-      const hasCore = rows.some((m) => m.id === CORE_PERSONA_MEMORY.id);
-
-      if (!hasCore) {
-        const { error: upsertErr } = await supabase.from('memories').upsert({
-          id: CORE_PERSONA_MEMORY.id,
-          category: CORE_PERSONA_MEMORY.category,
-          fact: CORE_PERSONA_MEMORY.fact,
-        });
-        if (upsertErr) console.error('Core persona seed warning:', upsertErr);
-        return [CORE_PERSONA_MEMORY, ...rows];
-      }
-
-      return rows.map((m) =>
-        m.id === CORE_PERSONA_MEMORY.id || m.category === 'system'
-          ? { ...m, locked: true }
-          : m
-      );
-    } catch (err) {
-      console.error('Unexpected getMemories crash:', err);
-      return [CORE_PERSONA_MEMORY];
-    }
+  if (error) {
+    throw new Error(`Supabase getMemories failed: ${error.message}`);
   }
 
-  const hasCore = memoryStore.memories.some((m) => m.id === CORE_PERSONA_MEMORY.id);
-  if (!hasCore) memoryStore.memories.unshift(CORE_PERSONA_MEMORY);
-  return [...memoryStore.memories];
+  const mapped = (data ?? []).map(mapMemoryRow).filter(Boolean);
+  return [CORE_PERSONA_MEMORY, ...mapped];
 }
 
-export async function addMemory({ category = 'general', fact }) {
-  const cleanFact = String(fact ?? '').trim().slice(0, 500);
-  if (!cleanFact) throw new Error('Memory fact is required.');
+export async function addMemory({ category = 'general', fact, content, importance = 1 }) {
+  const db = requireSupabase();
+  const cleanContent = String(content ?? fact ?? '').trim().slice(0, 500);
+  if (!cleanContent) throw new Error('Memory content is required.');
 
   const normalizedCategory = String(category ?? 'general').toLowerCase().trim();
   const safeCategory = VALID_CATEGORIES.has(normalizedCategory) ? normalizedCategory : 'general';
+  const safeImportance = Number.isFinite(Number(importance)) ? Math.max(1, Math.min(10, Number(importance))) : 1;
 
-  const record = {
-    id: `mem_${crypto.randomBytes(4).toString('hex')}`,
-    category: safeCategory,
-    fact: cleanFact,
-    created_at: new Date().toISOString(),
-  };
-
-  if (supabase) {
-    const { data, error } = await supabase
-      .from('memories')
-      .insert(record)
-      .select()
-      .single();
-    if (error) throw new Error(`Supabase addMemory failed: ${error.message}`);
-    return data;
-  }
-
-  memoryStore.memories.unshift(record);
-  return record;
+  const { data, error } = await db
+    .from('zen_memories')
+    .insert({
+      category: safeCategory,
+      content: cleanContent,
+      importance: safeImportance,
+    })
+    .select()
+    .single();
+  if (error) throw new Error(`Supabase addMemory failed: ${error.message}`);
+  return mapMemoryRow(data);
 }
 
 export async function deleteMemory(memoryId) {
+  const db = requireSupabase();
   const cleanId = String(memoryId ?? '').trim();
 
   if (cleanId === CORE_PERSONA_MEMORY.id || cleanId.startsWith('sys_')) {
     throw new Error('Core system personality memory is locked and cannot be erased.');
   }
 
-  if (supabase) {
-    const { error, count } = await supabase
-      .from('memories')
-      .delete({ count: 'exact' })
-      .eq('id', cleanId)
-      .neq('category', 'system');
-    if (error) throw new Error(`Supabase deleteMemory failed: ${error.message}`);
-    return (count ?? 0) > 0;
+  const { error, count } = await db
+    .from('zen_memories')
+    .delete({ count: 'exact' })
+    .eq('id', cleanId);
+  if (error) throw new Error(`Supabase deleteMemory failed: ${error.message}`);
+  return (count ?? 0) > 0;
+}
+
+// --- Global Settings (`zen_settings`) ---
+
+export async function getSettings() {
+  const db = requireSupabase();
+  const { data, error } = await db
+    .from('zen_settings')
+    .select('config, updated_at')
+    .eq('id', 'default')
+    .maybeSingle();
+  if (error) {
+    throw new Error(`Supabase getSettings failed: ${error.message}`);
+  }
+  if (data?.config && typeof data.config === 'object') {
+    return {
+      ...DEFAULT_ZEN_SETTINGS,
+      ...data.config,
+      updatedAt: data.updated_at || null,
+    };
+  }
+  return { ...DEFAULT_ZEN_SETTINGS };
+}
+
+export async function saveSettings(configPatch = {}) {
+  const db = requireSupabase();
+  const current = await getSettings();
+  const nextConfig = {
+    ...DEFAULT_ZEN_SETTINGS,
+    ...current,
+    ...(configPatch && typeof configPatch === 'object' ? configPatch : {}),
+  };
+  delete nextConfig.updatedAt;
+
+  if (typeof nextConfig.silenceTimeoutMs === 'number') {
+    nextConfig.silenceTimeoutMs = Math.max(600, Math.min(5000, nextConfig.silenceTimeoutMs));
+  }
+  if (typeof nextConfig.reminderLeadSeconds === 'number') {
+    nextConfig.reminderLeadSeconds = Math.max(0, Math.min(300, nextConfig.reminderLeadSeconds));
   }
 
-  const index = memoryStore.memories.findIndex(
-    (m) => m.id === cleanId && m.category !== 'system'
-  );
-  if (index === -1) return false;
-  memoryStore.memories.splice(index, 1);
-  return true;
+  const nowIso = new Date().toISOString();
+  const { error } = await db.from('zen_settings').upsert({
+    id: 'default',
+    config: nextConfig,
+    updated_at: nowIso,
+  });
+  if (error) throw new Error(`Supabase saveSettings failed: ${error.message}`);
+
+  return { ...nextConfig, updatedAt: nowIso };
 }
 
 export async function getSystemPrompt() {
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('memories')
-        .select('fact')
-        .eq('id', SYSTEM_PROMPT_RECORD_ID)
-        .maybeSingle();
-      if (!error && data && typeof data.fact === 'string' && data.fact.trim()) {
-        return {
-          prompt: data.fact.trim(),
-          isCustom: true,
-          defaultPrompt: DEFAULT_SYSTEM_PROMPT,
-        };
-      }
-    } catch (err) {
-      console.error('Supabase getSystemPrompt error:', err);
-    }
+  const db = requireSupabase();
+  const { data, error } = await db
+    .from('zen_settings')
+    .select('config')
+    .eq('id', 'system_prompt')
+    .maybeSingle();
+  if (error) {
+    throw new Error(`Supabase getSystemPrompt failed: ${error.message}`);
   }
-
-  if (memoryStore.customSystemPrompt) {
+  const prompt = data?.config?.prompt;
+  if (typeof prompt === 'string' && prompt.trim()) {
     return {
-      prompt: memoryStore.customSystemPrompt,
+      prompt: prompt.trim(),
       isCustom: true,
       defaultPrompt: DEFAULT_SYSTEM_PROMPT,
     };
@@ -271,21 +286,19 @@ export async function getSystemPrompt() {
 }
 
 export async function setSystemPrompt(promptText) {
+  const db = requireSupabase();
   const clean = String(promptText ?? '').trim().slice(0, 4000);
   if (!clean || clean === DEFAULT_SYSTEM_PROMPT) {
     return resetSystemPrompt();
   }
 
-  if (supabase) {
-    const { error } = await supabase.from('memories').upsert({
-      id: SYSTEM_PROMPT_RECORD_ID,
-      category: 'system',
-      fact: clean,
-    });
-    if (error) throw new Error(`Supabase setSystemPrompt failed: ${error.message}`);
-  }
+  const { error } = await db.from('zen_settings').upsert({
+    id: 'system_prompt',
+    config: { prompt: clean },
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(`Supabase setSystemPrompt failed: ${error.message}`);
 
-  memoryStore.customSystemPrompt = clean;
   return {
     prompt: clean,
     isCustom: true,
@@ -294,15 +307,10 @@ export async function setSystemPrompt(promptText) {
 }
 
 export async function resetSystemPrompt() {
-  if (supabase) {
-    const { error } = await supabase
-      .from('memories')
-      .delete()
-      .eq('id', SYSTEM_PROMPT_RECORD_ID);
-    if (error) throw new Error(`Supabase resetSystemPrompt failed: ${error.message}`);
-  }
+  const db = requireSupabase();
+  const { error } = await db.from('zen_settings').delete().eq('id', 'system_prompt');
+  if (error) throw new Error(`Supabase resetSystemPrompt failed: ${error.message}`);
 
-  memoryStore.customSystemPrompt = null;
   return {
     prompt: DEFAULT_SYSTEM_PROMPT,
     isCustom: false,
@@ -311,10 +319,11 @@ export async function resetSystemPrompt() {
 }
 
 export async function getState() {
-  const [tasks, memories, systemPromptInfo] = await Promise.all([
+  const [tasks, memories, systemPromptInfo, settings] = await Promise.all([
     getTasks(),
     getMemories(),
     getSystemPrompt(),
+    getSettings(),
   ]);
   const pendingTasks = tasks.filter((t) => t.status !== 'completed');
   const highPriorityPending = pendingTasks.filter((t) => t.priority === 'high');
@@ -322,6 +331,7 @@ export async function getState() {
   return {
     tasks,
     memories,
+    settings,
     systemPrompt: systemPromptInfo.prompt,
     isCustomSystemPrompt: systemPromptInfo.isCustom,
     defaultSystemPrompt: systemPromptInfo.defaultPrompt,
@@ -340,71 +350,64 @@ export async function getState() {
   };
 }
 
+// --- Auth Fallback Persistence (`zen_settings` id = 'claimed_passcode') ---
+
 export function getClaimedPasscodeHash() {
-  return memoryStore.claimedPasscodeHash;
+  return null;
 }
 
-export function setClaimedPasscodeHash(hashRecord) {
-  if (memoryStore.claimedPasscodeHash) return false;
-  memoryStore.claimedPasscodeHash = hashRecord;
-  return true;
+export function setClaimedPasscodeHash() {
+  return false;
 }
 
 export async function loadClaimedPasscodeHash() {
-  if (memoryStore.claimedPasscodeHash) return memoryStore.claimedPasscodeHash;
-  if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('memories')
-        .select('fact')
-        .eq('id', CLAIMED_PASSCODE_RECORD_ID)
-        .maybeSingle();
-      if (!error && data && data.fact) {
-        const parsed = JSON.parse(data.fact);
-        if (parsed?.salt && parsed?.derived) {
-          memoryStore.claimedPasscodeHash = parsed;
-          return parsed;
-        }
-      }
-    } catch {
-      // Ignore parse/query errors
-    }
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from('zen_settings')
+    .select('config')
+    .eq('id', 'claimed_passcode')
+    .maybeSingle();
+  const parsed = data?.config;
+  if (!error && parsed?.salt && parsed?.derived) {
+    return parsed;
   }
   return null;
 }
 
 export async function saveClaimedPasscodeHash(hashRecord) {
+  const db = requireSupabase();
   const existing = await loadClaimedPasscodeHash();
   if (existing) return false;
-  if (supabase) {
-    const { error } = await supabase.from('memories').upsert({
-      id: CLAIMED_PASSCODE_RECORD_ID,
-      category: 'system',
-      fact: JSON.stringify(hashRecord),
-    });
-    if (error) throw new Error(`Supabase saveClaimedPasscodeHash failed: ${error.message}`);
-  }
-  memoryStore.claimedPasscodeHash = hashRecord;
+  const { error } = await db.from('zen_settings').upsert({
+    id: 'claimed_passcode',
+    config: hashRecord,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(`Supabase saveClaimedPasscodeHash failed: ${error.message}`);
   return true;
 }
 
-// --- Temporary Guest Call Rooms (30-minute TTL) ---
+// --- Guest Call Rooms (`zen_call_rooms`) ---
 
-function toCallRecordId(roomId) {
-  return `${CALL_ROOM_ID_PREFIX}${roomId}`;
-}
-
-async function saveCallRoomRecord(room) {
-  memoryStore.callRooms.set(room.id, room);
-  if (supabase) {
-    const { error } = await supabase.from('memories').upsert({
-      id: toCallRecordId(room.id),
-      category: 'system',
-      fact: JSON.stringify(room),
-    });
-    if (error) throw new Error(`Supabase saveCallRoomRecord failed: ${error.message}`);
-  }
-  return room;
+function mapCallRoomRow(row) {
+  if (!row) return null;
+  const messages = Array.isArray(row.messages) ? row.messages : [];
+  const initialGreeting = messages[0]?.content || '';
+  return {
+    id: row.room_id,
+    room_id: row.room_id,
+    recipientName: row.recipient_name || 'Guest',
+    recipientEmail: row.recipient_email || '',
+    objective: row.purpose || '',
+    purpose: row.purpose || '',
+    initialGreeting,
+    status: row.status || 'ringing',
+    messages,
+    transcript: messages,
+    summary: row.summary || null,
+    expiresAt: row.expires_at || null,
+    updatedAt: row.updated_at || null,
+  };
 }
 
 export async function createCallRoom({
@@ -413,70 +416,90 @@ export async function createCallRoom({
   objective,
   initialGreeting = '',
 }) {
+  const db = requireSupabase();
   const roomId = `call_${crypto.randomBytes(5).toString('hex')}`;
   const now = Date.now();
-  const room = {
-    id: roomId,
-    recipientName: String(recipientName ?? '').trim() || 'Guest',
-    recipientEmail: String(recipientEmail ?? '').trim(),
-    objective: String(objective ?? '').trim(),
-    initialGreeting:
-      String(initialGreeting ?? '').trim() ||
-      `Hi ${String(recipientName ?? 'there').trim() || 'there'}, this is ZEN calling on behalf of K.`,
-    status: 'active',
-    transcript: [],
+  const nowIso = new Date(now).toISOString();
+  const expiresIso = new Date(now + CALL_ROOM_TTL_MS).toISOString();
+
+  const greetingText =
+    String(initialGreeting ?? '').trim() ||
+    `Hi ${String(recipientName ?? 'there').trim() || 'there'}, this is ZEN calling on behalf of K.`;
+
+  const messages = [
+    {
+      role: 'assistant',
+      content: greetingText,
+      timestamp: nowIso,
+    },
+  ];
+
+  const row = {
+    room_id: roomId,
+    recipient_name: String(recipientName ?? '').trim() || 'Guest',
+    recipient_email: String(recipientEmail ?? '').trim(),
+    purpose: String(objective ?? '').trim(),
+    status: 'ringing',
+    messages,
     summary: null,
-    createdAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + CALL_ROOM_TTL_MS).toISOString(),
-    completedAt: null,
+    expires_at: expiresIso,
+    updated_at: nowIso,
   };
 
-  if (room.initialGreeting) {
-    room.transcript.push({
-      role: 'assistant',
-      content: room.initialGreeting,
-      timestamp: room.createdAt,
-    });
-  }
-
-  return saveCallRoomRecord(room);
+  const { data, error } = await db.from('zen_call_rooms').insert(row).select().single();
+  if (error) throw new Error(`Supabase createCallRoom failed: ${error.message}`);
+  return mapCallRoomRow(data);
 }
 
 export async function getCallRoom(roomId) {
+  const db = requireSupabase();
   const cleanId = String(roomId ?? '').trim();
   if (!cleanId) return null;
 
-  let room = memoryStore.callRooms.get(cleanId) || null;
-  if (!room && supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('memories')
-        .select('fact')
-        .eq('id', toCallRecordId(cleanId))
-        .maybeSingle();
-      if (!error && data?.fact) {
-        room = JSON.parse(data.fact);
-        memoryStore.callRooms.set(cleanId, room);
-      }
-    } catch (err) {
-      console.error('Supabase getCallRoom error:', err);
-      return null;
-    }
+  const { data, error } = await db
+    .from('zen_call_rooms')
+    .select('*')
+    .eq('room_id', cleanId)
+    .maybeSingle();
+  if (error) throw new Error(`Supabase getCallRoom failed: ${error.message}`);
+  if (!data) return null;
+
+  let row = data;
+  const isExpired = Boolean(row.expires_at && Date.now() > Date.parse(row.expires_at));
+  if (isExpired && row.status !== 'completed' && row.status !== 'expired') {
+    const nowIso = new Date().toISOString();
+    row = { ...row, status: 'expired', updated_at: nowIso };
+    await db
+      .from('zen_call_rooms')
+      .update({ status: 'expired', updated_at: nowIso })
+      .eq('room_id', cleanId);
   }
 
+  return mapCallRoomRow(row);
+}
+
+export async function markCallRoomActive(roomId) {
+  const db = requireSupabase();
+  const cleanId = String(roomId ?? '').trim();
+  const room = await getCallRoom(cleanId);
   if (!room) return null;
+  if (room.status === 'expired' || room.status === 'completed') return room;
 
-  const isExpired = Boolean(room.expiresAt && Date.now() > Date.parse(room.expiresAt));
-  if (isExpired && room.status === 'active') {
-    room = { ...room, status: 'expired' };
-    await saveCallRoomRecord(room).catch(() => {});
-  }
-
-  return room;
+  const nowIso = new Date().toISOString();
+  const { data, error } = await db
+    .from('zen_call_rooms')
+    .update({ status: 'active', updated_at: nowIso })
+    .eq('room_id', cleanId)
+    .select()
+    .single();
+  if (error) throw new Error(`Supabase markCallRoomActive failed: ${error.message}`);
+  return mapCallRoomRow(data);
 }
 
 export async function appendCallTurn(roomId, { role, content }) {
-  const room = await getCallRoom(roomId);
+  const db = requireSupabase();
+  const cleanId = String(roomId ?? '').trim();
+  const room = await getCallRoom(cleanId);
   if (!room) throw new Error('Call room not found.');
   if (room.status === 'expired') throw new Error('Call room has expired.');
   if (room.status === 'completed') throw new Error('Call room is already completed.');
@@ -484,31 +507,183 @@ export async function appendCallTurn(roomId, { role, content }) {
   const cleanContent = String(content ?? '').trim();
   if (!cleanContent) return room;
 
-  const updated = {
-    ...room,
-    transcript: [
-      ...(Array.isArray(room.transcript) ? room.transcript : []),
-      {
-        role: role === 'assistant' ? 'assistant' : 'guest',
-        content: cleanContent.slice(0, 2000),
-        timestamp: new Date().toISOString(),
-      },
-    ],
-  };
+  const nextMessages = [
+    ...(Array.isArray(room.messages) ? room.messages : []),
+    {
+      role: role === 'assistant' ? 'assistant' : 'guest',
+      content: cleanContent.slice(0, 2000),
+      timestamp: new Date().toISOString(),
+    },
+  ];
+  const nextStatus = role === 'guest' ? 'replied' : 'active';
+  const nowIso = new Date().toISOString();
 
-  return saveCallRoomRecord(updated);
+  const { data, error } = await db
+    .from('zen_call_rooms')
+    .update({
+      messages: nextMessages,
+      status: nextStatus,
+      updated_at: nowIso,
+    })
+    .eq('room_id', cleanId)
+    .select()
+    .single();
+  if (error) throw new Error(`Supabase appendCallTurn failed: ${error.message}`);
+  return mapCallRoomRow(data);
 }
 
 export async function completeCallRoom(roomId, summary = null) {
-  const room = await getCallRoom(roomId);
+  const db = requireSupabase();
+  const cleanId = String(roomId ?? '').trim();
+  const room = await getCallRoom(cleanId);
   if (!room) return null;
 
-  const updated = {
-    ...room,
-    status: 'completed',
-    summary: summary ? String(summary).trim().slice(0, 500) : room.summary,
-    completedAt: new Date().toISOString(),
-  };
+  const nowIso = new Date().toISOString();
+  const cleanSummary = summary ? String(summary).trim().slice(0, 500) : room.summary;
 
-  return saveCallRoomRecord(updated);
+  const { data, error } = await db
+    .from('zen_call_rooms')
+    .update({
+      status: 'completed',
+      summary: cleanSummary,
+      updated_at: nowIso,
+    })
+    .eq('room_id', cleanId)
+    .select()
+    .single();
+  if (error) throw new Error(`Supabase completeCallRoom failed: ${error.message}`);
+  return mapCallRoomRow(data);
+}
+
+export async function getLatestCallRoom() {
+  const db = requireSupabase();
+  const { data, error } = await db
+    .from('zen_call_rooms')
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(`Supabase getLatestCallRoom failed: ${error.message}`);
+  return data ? mapCallRoomRow(data) : null;
+}
+
+// --- Scheduled Reminders (`reminders`) ---
+
+const VALID_RECURRENCES = new Set(['none', 'daily', 'weekdays']);
+
+export async function createReminder({ title, message = '', target_at, recurrence = 'none' }) {
+  const db = requireSupabase();
+  const cleanTitle = String(title ?? '').trim().slice(0, 240);
+  if (!cleanTitle) throw new Error('Reminder title is required.');
+
+  const targetMs = Date.parse(String(target_at || ''));
+  if (!Number.isFinite(targetMs)) {
+    throw new Error('Valid ISO-8601 target_at timestamp is required.');
+  }
+
+  const settings = await getSettings();
+  const leadSec = Number.isFinite(Number(settings?.reminderLeadSeconds))
+    ? Math.max(0, Number(settings.reminderLeadSeconds))
+    : 15;
+
+  const dispatchMs = targetMs - leadSec * 1000;
+  const normRecurrence = VALID_RECURRENCES.has(String(recurrence || '').toLowerCase())
+    ? String(recurrence).toLowerCase()
+    : 'none';
+
+  const { data, error } = await db
+    .from('reminders')
+    .insert({
+      title: cleanTitle,
+      message: String(message || cleanTitle).trim().slice(0, 500),
+      target_at: new Date(targetMs).toISOString(),
+      dispatch_at: new Date(dispatchMs).toISOString(),
+      recurrence: normRecurrence,
+      status: 'pending',
+    })
+    .select()
+    .single();
+
+  if (error) throw new Error(`Supabase createReminder failed: ${error.message}`);
+  return data;
+}
+
+export async function listReminders(status = 'pending') {
+  const db = requireSupabase();
+  let query = db.from('reminders').select('*').order('target_at', { ascending: true });
+  if (status && status !== 'all') {
+    query = query.eq('status', status);
+  }
+  const { data, error } = await query.limit(50);
+  if (error) throw new Error(`Supabase listReminders failed: ${error.message}`);
+  return data ?? [];
+}
+
+export async function cancelReminder(idOrTitle) {
+  const db = requireSupabase();
+  const clean = String(idOrTitle ?? '').trim();
+  if (!clean) throw new Error('Reminder ID or title is required.');
+
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
+  if (isUuid) {
+    const { data, error } = await db
+      .from('reminders')
+      .update({ status: 'cancelled' })
+      .eq('id', clean)
+      .eq('status', 'pending')
+      .select();
+    if (error) throw new Error(`Supabase cancelReminder failed: ${error.message}`);
+    return (data ?? []).length > 0;
+  }
+
+  const { data, error } = await db
+    .from('reminders')
+    .update({ status: 'cancelled' })
+    .eq('status', 'pending')
+    .ilike('title', `%${clean}%`)
+    .select();
+  if (error) throw new Error(`Supabase cancelReminder failed: ${error.message}`);
+  return (data ?? []).length > 0;
+}
+
+export async function claimDueReminders() {
+  const db = requireSupabase();
+  const nowIso = new Date().toISOString();
+
+  // Atomic update prevents duplicate webhook triggers across concurrent cron pings
+  const { data, error } = await db
+    .from('reminders')
+    .update({ status: 'triggered', triggered_at: nowIso })
+    .eq('status', 'pending')
+    .lte('dispatch_at', nowIso)
+    .select();
+
+  if (error) throw new Error(`Supabase claimDueReminders failed: ${error.message}`);
+  return data ?? [];
+}
+
+export async function scheduleNextRecurrence(reminder) {
+  if (!reminder || (reminder.recurrence !== 'daily' && reminder.recurrence !== 'weekdays')) {
+    return null;
+  }
+
+  const baseTarget = new Date(reminder.target_at);
+  if (Number.isNaN(baseTarget.getTime())) return null;
+
+  const nextTarget = new Date(baseTarget.getTime() + 24 * 60 * 60 * 1000);
+  if (reminder.recurrence === 'weekdays') {
+    const istOffsetMs = 5.5 * 60 * 60 * 1000;
+    while (true) {
+      const istDay = new Date(nextTarget.getTime() + istOffsetMs).getUTCDay();
+      if (istDay !== 0 && istDay !== 6) break;
+      nextTarget.setTime(nextTarget.getTime() + 24 * 60 * 60 * 1000);
+    }
+  }
+
+  return createReminder({
+    title: reminder.title,
+    message: reminder.message || reminder.title,
+    target_at: nextTarget.toISOString(),
+    recurrence: reminder.recurrence,
+  });
 }

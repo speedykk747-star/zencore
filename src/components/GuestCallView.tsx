@@ -1,6 +1,11 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, Phone, PhoneOff, Send } from 'lucide-react';
-import { fetchGuestCallRoom, sendGuestCallTurn, type GuestCallRoomMeta } from '../services/apiClient';
+import {
+  fetchGuestCallRoom,
+  markGuestCallAnswered,
+  sendGuestCallTurn,
+  type GuestCallRoomMeta,
+} from '../services/apiClient';
 import {
   cancelZenSpeech,
   hydrateZenVoices,
@@ -246,6 +251,7 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
 
     setPhase('active');
     phaseRef.current = 'active';
+    void markGuestCallAnswered(roomId);
     speakLine(roomMeta.initialGreeting, false);
   }
 

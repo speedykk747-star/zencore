@@ -136,6 +136,62 @@ export const TOOL_SCHEMAS = [
       required: ['recipient_name', 'recipient_email', 'objective'],
     },
   },
+  {
+    name: 'create_reminder',
+    description:
+      'Schedule a timed reminder or MacroDroid incoming-call alarm in Supabase reminders table.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Short reminder title or topic.',
+        },
+        message: {
+          type: 'string',
+          description: 'Spoken briefing message when the alarm triggers.',
+        },
+        target_at: {
+          type: 'string',
+          description: 'Exact ISO-8601 timestamp with +05:30 IST offset (e.g. 2026-12-05T07:30:00+05:30).',
+        },
+        recurrence: {
+          type: 'string',
+          enum: ['none', 'daily', 'weekdays'],
+          description: 'Optional recurrence schedule.',
+        },
+      },
+      required: ['title', 'target_at'],
+    },
+  },
+  {
+    name: 'list_reminders',
+    description: 'List scheduled reminders from Supabase.',
+    parameters: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['pending', 'triggered', 'cancelled', 'all'],
+          description: 'Filter reminders by status (defaults to pending).',
+        },
+      },
+    },
+  },
+  {
+    name: 'cancel_reminder',
+    description: 'Cancel a pending scheduled reminder by ID or title.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id_or_title: {
+          type: 'string',
+          description: 'UUID or title substring of the reminder to cancel.',
+        },
+      },
+      required: ['id_or_title'],
+    },
+  },
 ];
 
 const WEATHER_CODES = {
@@ -436,6 +492,26 @@ export async function executeTool(toolName, rawArgs = {}) {
           expiresAt: room.expiresAt,
           messageId: emailInfo.messageId,
         };
+        break;
+      }
+      case 'create_reminder': {
+        const created = await storageService.createReminder({
+          title: rawArgs.title,
+          message: rawArgs.message ?? rawArgs.title,
+          target_at: rawArgs.target_at,
+          recurrence: rawArgs.recurrence ?? 'none',
+        });
+        result = { scheduled: true, reminder: created };
+        break;
+      }
+      case 'list_reminders': {
+        const items = await storageService.listReminders(rawArgs.status ?? 'pending');
+        result = { count: items.length, reminders: items };
+        break;
+      }
+      case 'cancel_reminder': {
+        const cancelled = await storageService.cancelReminder(rawArgs.id_or_title);
+        result = { cancelled, query: rawArgs.id_or_title };
         break;
       }
       default:

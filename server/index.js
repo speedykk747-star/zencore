@@ -45,6 +45,8 @@ export function createApiApp() {
         brain: brainStatus.mode.toUpperCase(),
         storage: storageService.getStorageMode().toUpperCase(),
       },
+      appUrl: (process.env.APP_URL || process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, ''),
+      realtime: storageService.getPublicRealtimeConfig(),
       tools: TOOL_SCHEMAS.map((t) => ({ name: t.name, description: t.description })),
     });
   });
@@ -109,8 +111,8 @@ export function createApiApp() {
     return res.json({ authenticated: false });
   });
 
-  // POST /api/agent — Loads full database state (system + saved memories & tasks) on every turn
-  app.post('/api/agent', requireAuth, async (req, res) => {
+  // POST /api/agent & POST /api/chat — Loads full database state on every turn and awaits memory writes
+  async function handleAgentChat(req, res) {
     try {
       const rawMessage = req.body?.message;
       if (typeof rawMessage !== 'string' || !rawMessage.trim()) {
@@ -129,7 +131,7 @@ export function createApiApp() {
           content: item.content.slice(0, 2000),
         }));
 
-      // Fetch full live state from storageService (includes system/core memories, saved memories, and tasks)
+      // Fetch full live state from storageService (global zen_memories, tasks, zen_settings)
       const currentState = await storageService.getState();
 
       const agentResult = await aiBrainService.processMessage({
@@ -144,7 +146,10 @@ export function createApiApp() {
         error: err instanceof Error ? err.message : 'Agent processing error.',
       });
     }
-  });
+  }
+
+  app.post('/api/agent', requireAuth, handleAgentChat);
+  app.post('/api/chat', requireAuth, handleAgentChat);
 
   // GET /api/state — Returns live tasks and memories from storageService
   app.get('/api/state', requireAuth, async (_req, res) => {
@@ -237,6 +242,41 @@ export function createApiApp() {
     }
   });
 
+  // Global Device & UI Settings (`zen_settings`)
+  app.get('/api/settings', requireAuth, async (_req, res) => {
+    try {
+      const settings = await storageService.getSettings();
+      return res.json({ settings });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load settings.',
+      });
+    }
+  });
+
+  app.put('/api/settings', requireAuth, async (req, res) => {
+    try {
+      const settings = await storageService.saveSettings(req.body || {});
+      return res.json({ settings });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to save settings.',
+      });
+    }
+  });
+
+  // Latest Guest Call Room Status (for HUD real-time sync / 3s polling fallback)
+  app.get('/api/calls/latest', requireAuth, async (_req, res) => {
+    try {
+      const call = await storageService.getLatestCallRoom();
+      return res.json({ call });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch latest call room.',
+      });
+    }
+  });
+
   // Authenticated HUD briefing trigger
   app.post('/api/briefing', requireAuth, async (_req, res) => {
     try {
@@ -285,6 +325,20 @@ export function createApiApp() {
     }
   });
 
+  app.post('/api/call/:roomId/answer', async (req, res) => {
+    try {
+      const room = await storageService.markCallRoomActive(req.params.roomId);
+      if (!room) {
+        return res.status(404).json({ error: 'Call room not found.' });
+      }
+      return res.json({ status: room.status });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to mark call active.',
+      });
+    }
+  });
+
   app.post('/api/call/:roomId/turn', async (req, res) => {
     try {
       const roomId = req.params.roomId;
@@ -292,7 +346,7 @@ export function createApiApp() {
       if (!room) {
         return res.status(404).json({ error: 'Call room not found.' });
       }
-      if (room.status !== 'active') {
+      if (room.status === 'expired' || room.status === 'completed') {
         return res.status(410).json({
           error:
             room.status === 'expired'
@@ -348,6 +402,121 @@ export function createApiApp() {
       });
     }
   });
+
+  // MacroDroid Test Ring (authenticated HUD action)
+  async function fireMacrodroidWebhook(baseUrl, { title, message, target_time_ist }) {
+    const cleanUrl = String(baseUrl || '').trim();
+    if (!cleanUrl || !cleanUrl.startsWith('http')) {
+      throw new Error('MacroDroid Webhook URL is not configured.');
+    }
+    const separator = cleanUrl.includes('?') ? '&' : '?';
+    const urlWithMsg = `${cleanUrl}${separator}msg=${encodeURIComponent(message || title)}`;
+    const res = await fetch(urlWithMsg, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, message: message || title, target_time_ist }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      throw new Error(`MacroDroid webhook returned HTTP ${res.status}`);
+    }
+    return res.status;
+  }
+
+  app.post('/api/reminders/test', requireAuth, async (req, res) => {
+    try {
+      const settings = await storageService.getSettings();
+      const webhookUrl =
+        typeof req.body?.webhookUrl === 'string' && req.body.webhookUrl.trim()
+          ? req.body.webhookUrl.trim()
+          : settings.macrodroidWebhookUrl;
+      const nowIst = new Date().toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      });
+      const status = await fireMacrodroidWebhook(webhookUrl, {
+        title: 'ZEN Test Ring',
+        message: 'Incoming call test from ZEN Core.',
+        target_time_ist: nowIst,
+      });
+      return res.json({ ok: true, status });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'MacroDroid test failed.',
+      });
+    }
+  });
+
+  // GET / POST /api/cron/check-reminders — Authenticated via Authorization Bearer or ?secret=APP_SECRET
+  async function handleCheckReminders(req, res) {
+    try {
+      const bearer = authService.extractBearerToken(req);
+      const querySecret = typeof req.query?.secret === 'string' ? req.query.secret.trim() : '';
+      const candidateSecret = bearer || querySecret;
+
+      if (!candidateSecret || !(await authService.verifyPasscodeAsync(candidateSecret))) {
+        return res.status(401).json({
+          error: 'Unauthorized cron request. Provide Authorization: Bearer <APP_SECRET> or ?secret=<APP_SECRET>.',
+        });
+      }
+
+      const claimed = await storageService.claimDueReminders();
+      const settings = await storageService.getSettings();
+      const webhookUrl = settings?.macrodroidWebhookUrl || '';
+
+      const results = [];
+      for (const rem of claimed) {
+        const targetIst = new Date(rem.target_at).toLocaleString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        });
+
+        let webhookStatus = 'skipped_no_url';
+        if (webhookUrl && webhookUrl.startsWith('http')) {
+          try {
+            const code = await fireMacrodroidWebhook(webhookUrl, {
+              title: rem.title,
+              message: rem.message || rem.title,
+              target_time_ist: targetIst,
+            });
+            webhookStatus = `ok_${code}`;
+          } catch (err) {
+            webhookStatus = `err_${err instanceof Error ? err.message : 'failed'}`;
+          }
+        }
+
+        let nextScheduled = null;
+        if (rem.recurrence === 'daily' || rem.recurrence === 'weekdays') {
+          nextScheduled = await storageService.scheduleNextRecurrence(rem).catch(() => null);
+        }
+
+        results.push({
+          id: rem.id,
+          title: rem.title,
+          target_time_ist: targetIst,
+          webhookStatus,
+          nextScheduledId: nextScheduled?.id || null,
+        });
+      }
+
+      return res.json({
+        checkedAt: new Date().toISOString(),
+        claimedCount: claimed.length,
+        triggered: results,
+      });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to check reminders.',
+      });
+    }
+  }
+
+  app.get('/api/cron/check-reminders', handleCheckReminders);
+  app.post('/api/cron/check-reminders', handleCheckReminders);
 
   // POST /api/cron/briefing — Protected by x-cron-secret header check against process.env.APP_SECRET
   app.post('/api/cron/briefing', async (req, res) => {

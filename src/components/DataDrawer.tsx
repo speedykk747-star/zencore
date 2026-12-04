@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Lock, RefreshCw, RotateCcw, Save, Search, Trash2, X } from 'lucide-react';
+import { BellRing, Check, Copy, Lock, RefreshCw, RotateCcw, Save, Search, Trash2, X } from 'lucide-react';
 import type {
   FrontendSettings,
   MemoryCategory,
@@ -16,7 +16,9 @@ interface DataDrawerProps {
   error: string | null;
   highlightedIds: Set<string>;
   settings: FrontendSettings;
+  appUrl?: string;
   onUpdateSettings: (patch: Partial<FrontendSettings>) => void;
+  onTestMacrodroidRing: (webhookUrl?: string) => Promise<void>;
   onSaveSystemPrompt: (prompt: string) => Promise<void>;
   onResetSystemPrompt: () => Promise<void>;
   onRefresh: () => void;
@@ -50,7 +52,9 @@ export function DataDrawer({
   error,
   highlightedIds,
   settings,
+  appUrl,
   onUpdateSettings,
+  onTestMacrodroidRing,
   onSaveSystemPrompt,
   onResetSystemPrompt,
   onRefresh,
@@ -68,6 +72,13 @@ export function DataDrawer({
   const [promptDraft, setPromptDraft] = useState(state?.systemPrompt ?? '');
   const [promptSaving, setPromptSaving] = useState(false);
   const [promptFeedback, setPromptFeedback] = useState<string | null>(null);
+  const [ringStatus, setRingStatus] = useState<string | null>(null);
+  const [ringTesting, setRingTesting] = useState(false);
+  const [cronCopied, setCronCopied] = useState(false);
+
+  const resolvedOrigin =
+    appUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+  const cronPingerUrl = `${resolvedOrigin}/api/cron/check-reminders?secret=YOUR_APP_SECRET`;
 
   // Available speechSynthesis voices
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -617,6 +628,27 @@ export function DataDrawer({
                   />
                 </div>
 
+                {/* Speech Silence Delay */}
+                <div className="space-y-1">
+                  <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    <span>SPEECH SILENCE DELAY</span>
+                    <span className="tabular-nums text-zinc-200">
+                      {((settings.silenceTimeoutMs ?? 1800) / 1000).toFixed(1)}s
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min="600"
+                    max="5000"
+                    step="200"
+                    value={settings.silenceTimeoutMs ?? 1800}
+                    onChange={(e) =>
+                      onUpdateSettings({ silenceTimeoutMs: parseInt(e.target.value, 10) })
+                    }
+                    className="w-full accent-zinc-200"
+                  />
+                </div>
+
                 {/* Word-by-Word Display Speed */}
                 <div className="space-y-1">
                   <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
@@ -676,6 +708,144 @@ export function DataDrawer({
                     ))}
                   </div>
                 </div>
+
+                {/* Optional Macrodroid Webhook & Reminder Lead */}
+                <div className="grid grid-cols-1 gap-3 pt-1">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="zen-macrodroid-url"
+                      className="block font-mono text-[10px] uppercase tracking-wider text-zinc-400"
+                    >
+                      MACRODROID WEBHOOK URL
+                    </label>
+                    <input
+                      id="zen-macrodroid-url"
+                      type="url"
+                      value={settings.macrodroidWebhookUrl ?? ''}
+                      onChange={(e) => onUpdateSettings({ macrodroidWebhookUrl: e.target.value })}
+                      placeholder="https://trigger.macrodroid.com/..."
+                      className="h-8 w-full border border-zinc-800 bg-zinc-950 px-2.5 font-mono text-xs text-zinc-200 placeholder:text-zinc-700 focus:border-zinc-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                      <span>REMINDER LEAD TIME</span>
+                      <span className="tabular-nums text-zinc-200">
+                        {settings.reminderLeadSeconds ?? 15}s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="120"
+                      step="5"
+                      value={settings.reminderLeadSeconds ?? 15}
+                      onChange={(e) =>
+                        onUpdateSettings({ reminderLeadSeconds: parseInt(e.target.value, 10) })
+                      }
+                      className="w-full accent-zinc-200"
+                    />
+                  </div>
+
+                  {/* Copyable Cron Pinger URL & Test MacroDroid Ring */}
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                      <span>CRON PINGER URL</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(cronPingerUrl).then(() => {
+                            setCronCopied(true);
+                            window.setTimeout(() => setCronCopied(false), 2000);
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 text-zinc-300 hover:text-white"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{cronCopied ? 'COPIED' : 'COPY'}</span>
+                      </button>
+                    </div>
+                    <div className="truncate border border-zinc-900 bg-zinc-950 px-2.5 py-1.5 font-mono text-[10px] text-zinc-500">
+                      {cronPingerUrl}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={ringTesting || !settings.macrodroidWebhookUrl?.trim()}
+                      onClick={async () => {
+                        setRingTesting(true);
+                        setRingStatus(null);
+                        try {
+                          await onTestMacrodroidRing(settings.macrodroidWebhookUrl);
+                          setRingStatus('RING SENT');
+                        } catch (err) {
+                          setRingStatus(err instanceof Error ? err.message : 'RING FAILED');
+                        } finally {
+                          setRingTesting(false);
+                          window.setTimeout(() => setRingStatus(null), 3500);
+                        }
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 border border-zinc-700 bg-zinc-950 px-3 font-mono text-[10px] uppercase tracking-wider text-zinc-200 transition-colors hover:border-zinc-400 hover:text-white disabled:opacity-40"
+                    >
+                      <BellRing className="h-3 w-3" />
+                      <span>{ringTesting ? 'RINGING…' : 'TEST MACRODROID RING'}</span>
+                    </button>
+                    {ringStatus && (
+                      <span className="font-mono text-[10px] text-zinc-300 truncate">
+                        {ringStatus}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              {/* Compact Stored Memories Viewer/Editor (Supabase) */}
+              <section aria-label="Stored Memories Editor" className="space-y-2.5">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
+                  <span>STORED MEMORIES (SUPABASE)</span>
+                  <button
+                    type="button"
+                    onClick={onRefresh}
+                    className="text-zinc-500 hover:text-zinc-200 transition-colors"
+                  >
+                    SYNC ({savedMemories.length})
+                  </button>
+                </div>
+
+                {savedMemories.length === 0 ? (
+                  <p className="font-mono text-[11px] text-zinc-600">
+                    No stored user memories in database yet.
+                  </p>
+                ) : (
+                  <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                    {savedMemories.map((mem) => (
+                      <li
+                        key={mem.id}
+                        className="flex items-start justify-between gap-2 border border-zinc-900 bg-zinc-950/70 px-2.5 py-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <span className="font-mono text-[9px] uppercase text-zinc-500">
+                            {mem.category}
+                          </span>
+                          <p className="text-xs text-zinc-300 break-words">
+                            {mem.content || mem.fact}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyId === mem.id}
+                          onClick={() => void handleDeleteMemory(mem.id)}
+                          aria-label="Delete stored memory"
+                          className="p-1 text-zinc-600 transition-colors hover:text-zinc-200"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </section>
             </div>
           )}

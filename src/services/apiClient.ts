@@ -2,7 +2,9 @@ import type {
   AgentResponse,
   AuthResponse,
   AuthStatusResponse,
+  CallRoomSnapshot,
   CronBriefingResponse,
+  FrontendSettings,
   StateSnapshot,
   SystemPromptResponse,
   TaskItem,
@@ -172,9 +174,56 @@ export async function resetSystemPromptApi(token: string): Promise<SystemPromptR
   return parseResponse<SystemPromptResponse>(res);
 }
 
+export async function saveSettingsApi(
+  token: string,
+  settings: Partial<FrontendSettings>,
+): Promise<{ settings: FrontendSettings }> {
+  const res = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(settings),
+  });
+  return parseResponse<{ settings: FrontendSettings }>(res);
+}
+
+export async function fetchLatestCallRoom(
+  token: string,
+): Promise<{ call: CallRoomSnapshot | null }> {
+  const res = await fetch('/api/calls/latest', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  return parseResponse<{ call: CallRoomSnapshot | null }>(res);
+}
+
+export async function markGuestCallAnswered(roomId: string): Promise<void> {
+  await fetch(`/api/call/${encodeURIComponent(roomId)}/answer`, {
+    method: 'POST',
+  }).catch(() => undefined);
+}
+
+export async function testMacrodroidRingApi(
+  token: string,
+  webhookUrl?: string,
+): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch('/api/reminders/test', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ webhookUrl }),
+  });
+  return parseResponse<{ ok: boolean; status: number }>(res);
+}
+
 export interface GuestCallRoomMeta {
   recipientName: string;
-  status: 'active' | 'completed' | 'expired';
+  status: 'ringing' | 'active' | 'replied' | 'completed' | 'expired';
   initialGreeting: string;
 }
 
