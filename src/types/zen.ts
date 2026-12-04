@@ -128,10 +128,19 @@ export interface AuthResponse {
   mode?: string;
 }
 
+export interface HudCommand {
+  type: string;
+  key?: string;
+  value?: unknown;
+  settings?: Partial<FrontendSettings>;
+  payload?: unknown;
+}
+
 export interface AgentResponse {
   reply: string;
   tool_logs: ToolLog[];
   toolLogs?: ToolLog[];
+  hudCommands?: HudCommand[];
   brain?: string;
   distilledMemories?: MemoryItem[];
   timestamp?: string;

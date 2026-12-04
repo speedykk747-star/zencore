@@ -6,26 +6,206 @@ export const TOOL_SCHEMAS = [
   {
     name: 'save_memory',
     description:
-      'Persist a durable fact, preference, project detail, or context note into long-term memory.',
+      'Persist a durable fact, preference, project detail, contact email, or context note into Supabase zen_memories.',
     parameters: {
       type: 'object',
       properties: {
         category: {
           type: 'string',
-          enum: ['preferences', 'work', 'personal', 'system', 'general'],
+          enum: ['preferences', 'work', 'personal', 'general'],
           description: 'Semantic bucket for the memory record.',
         },
-        fact: {
+        content: {
           type: 'string',
           description: 'Concise factual statement to remember.',
         },
+        importance: {
+          type: 'integer',
+          description: 'Importance score from 1 (normal) to 5 (critical).',
+        },
       },
-      required: ['category', 'fact'],
+      required: ['category', 'content'],
+    },
+  },
+  {
+    name: 'search_memories',
+    description:
+      'Query Supabase zen_memories for stored facts, contacts, emails, preferences, or project details.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search keyword or phrase (leave empty to retrieve recent memories).',
+        },
+      },
+    },
+  },
+  {
+    name: 'delete_memory',
+    description:
+      'Delete matching rows from Supabase zen_memories by UUID or keyword.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id_or_keyword: {
+          type: 'string',
+          description: 'Exact memory UUID or keyword matching the memory content to delete.',
+        },
+      },
+      required: ['id_or_keyword'],
+    },
+  },
+  {
+    name: 'dispatch_call_room',
+    description:
+      'Create a temporary 30-minute voice call room in Supabase zen_call_rooms and email the invite link via Gmail SMTP.',
+    parameters: {
+      type: 'object',
+      properties: {
+        recipient_email: {
+          type: 'string',
+          description: 'Email address of the recipient.',
+        },
+        recipient_name: {
+          type: 'string',
+          description: 'Name of the recipient.',
+        },
+        purpose: {
+          type: 'string',
+          description: 'What ZEN should ask or tell the recipient on the call.',
+        },
+        opening_message: {
+          type: 'string',
+          description: 'Optional natural conversational opening line addressed directly to the recipient.',
+        },
+      },
+      required: ['recipient_email', 'recipient_name', 'purpose'],
+    },
+  },
+  {
+    name: 'check_call_rooms',
+    description:
+      'Read live status, messages, and summaries from Supabase zen_call_rooms.',
+    parameters: {
+      type: 'object',
+      properties: {
+        room_id: {
+          type: 'string',
+          description: 'Optional specific room_id to inspect; omit to list recent call rooms.',
+        },
+      },
+    },
+  },
+  {
+    name: 'create_reminder',
+    description:
+      'Schedule a timed reminder or MacroDroid incoming-call alarm in Supabase reminders table (IST / Asia/Kolkata).',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Short reminder title or topic.',
+        },
+        message: {
+          type: 'string',
+          description: 'Spoken briefing message when the alarm triggers.',
+        },
+        target_time_iso: {
+          type: 'string',
+          description: 'Exact ISO-8601 timestamp with +05:30 IST offset (e.g. 2026-12-05T07:30:00+05:30).',
+        },
+        recurrence: {
+          type: 'string',
+          enum: ['none', 'daily', 'weekdays'],
+          description: 'Optional recurrence schedule.',
+        },
+      },
+      required: ['title', 'target_time_iso'],
+    },
+  },
+  {
+    name: 'list_or_cancel_reminders',
+    description:
+      'List pending scheduled reminders or cancel a pending reminder by ID or title.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'cancel'],
+          description: 'Whether to list pending reminders or cancel one.',
+        },
+        reminder_id_or_title: {
+          type: 'string',
+          description: 'Required when action is cancel: UUID or title substring.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'update_console_setting',
+    description:
+      'Update a global setting in Supabase zen_settings and immediately apply it on the live HUD.',
+    parameters: {
+      type: 'object',
+      properties: {
+        key: {
+          type: 'string',
+          enum: [
+            'silenceTimeoutMs',
+            'macrodroidWebhookUrl',
+            'reminderLeadSeconds',
+            'voiceEnabled',
+            'autoSpeak',
+            'wordRevealSpeedMs',
+            'defaultViewMode',
+          ],
+          description: 'Setting key to update.',
+        },
+        value: {
+          type: 'string',
+          description: 'New value for the setting (numbers, booleans, or strings serialized as string or primitive).',
+        },
+      },
+      required: ['key', 'value'],
+    },
+  },
+  {
+    name: 'control_hud_console',
+    description:
+      'Directly control the ZEN HUD interface (open/close panels, mute/unmute voice, clear chat, or test MacroDroid ring).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'open_settings',
+            'close_settings',
+            'open_reminders',
+            'open_memories',
+            'open_calls',
+            'mute_voice',
+            'unmute_voice',
+            'clear_chat',
+            'test_macrodroid_ring',
+          ],
+          description: 'HUD control action to execute.',
+        },
+        payload: {
+          type: 'string',
+          description: 'Optional string payload for the action.',
+        },
+      },
+      required: ['action'],
     },
   },
   {
     name: 'create_task',
-    description: 'Create an actionable task or reminder in the persistent task queue.',
+    description: 'Create an actionable task or to-do item in the persistent task queue.',
     parameters: {
       type: 'object',
       properties: {
@@ -101,7 +281,7 @@ export const TOOL_SCHEMAS = [
   {
     name: 'web_search',
     description:
-      'Search the live web for current events, news, prices, sports, or general real-time information without API rate caps.',
+      'Search the live web for current events, news, prices, sports, or general real-time information.',
     parameters: {
       type: 'object',
       properties: {
@@ -111,85 +291,6 @@ export const TOOL_SCHEMAS = [
         },
       },
       required: ['query'],
-    },
-  },
-  {
-    name: 'initiate_guest_call',
-    description:
-      'Create a temporary 30-minute voice call room and email an invite link to a guest so ZEN can speak with them on behalf of K.',
-    parameters: {
-      type: 'object',
-      properties: {
-        recipient_name: {
-          type: 'string',
-          description: 'Name of the person to call.',
-        },
-        recipient_email: {
-          type: 'string',
-          description: 'Email address of the recipient.',
-        },
-        objective: {
-          type: 'string',
-          description: 'What ZEN should ask or tell the recipient on the call.',
-        },
-      },
-      required: ['recipient_name', 'recipient_email', 'objective'],
-    },
-  },
-  {
-    name: 'create_reminder',
-    description:
-      'Schedule a timed reminder or MacroDroid incoming-call alarm in Supabase reminders table.',
-    parameters: {
-      type: 'object',
-      properties: {
-        title: {
-          type: 'string',
-          description: 'Short reminder title or topic.',
-        },
-        message: {
-          type: 'string',
-          description: 'Spoken briefing message when the alarm triggers.',
-        },
-        target_at: {
-          type: 'string',
-          description: 'Exact ISO-8601 timestamp with +05:30 IST offset (e.g. 2026-12-05T07:30:00+05:30).',
-        },
-        recurrence: {
-          type: 'string',
-          enum: ['none', 'daily', 'weekdays'],
-          description: 'Optional recurrence schedule.',
-        },
-      },
-      required: ['title', 'target_at'],
-    },
-  },
-  {
-    name: 'list_reminders',
-    description: 'List scheduled reminders from Supabase.',
-    parameters: {
-      type: 'object',
-      properties: {
-        status: {
-          type: 'string',
-          enum: ['pending', 'triggered', 'cancelled', 'all'],
-          description: 'Filter reminders by status (defaults to pending).',
-        },
-      },
-    },
-  },
-  {
-    name: 'cancel_reminder',
-    description: 'Cancel a pending scheduled reminder by ID or title.',
-    parameters: {
-      type: 'object',
-      properties: {
-        id_or_title: {
-          type: 'string',
-          description: 'UUID or title substring of the reminder to cancel.',
-        },
-      },
-      required: ['id_or_title'],
     },
   },
 ];
@@ -234,6 +335,7 @@ async function fetchWeather(cityInput) {
   const cur = wx.current || {};
   const daily = wx.daily || {};
   return {
+    ok: true,
     location: `${place.name}${place.admin1 ? `, ${place.admin1}` : ''}, ${place.country}`,
     condition: WEATHER_CODES[cur.weather_code] || `Code ${cur.weather_code}`,
     temperature_c: cur.temperature_2m,
@@ -250,25 +352,26 @@ async function fetchWikipedia(queryInput) {
   const query = String(queryInput || '').trim();
   if (!query) throw new Error('Wikipedia query is required.');
 
-  const headers = { 'User-Agent': 'ZEN-Personal-Assistant/1.0 (https://kkzencore.vercel.app)' };
+  const headers = { 'User-Agent': 'ZEN-Personal-Assistant/1.0' };
   const searchUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(query)}&limit=3&namespace=0&format=json`;
   const searchRes = await fetch(searchUrl, { headers, signal: AbortSignal.timeout(5000) });
   if (!searchRes.ok) throw new Error(`Wikipedia search failed (${searchRes.status})`);
 
   const [, titles = [], , urls = []] = await searchRes.json();
   if (!titles.length) {
-    return { found: false, query, message: `No Wikipedia article found for "${query}".` };
+    return { ok: true, found: false, query, message: `No Wikipedia article found for "${query}".` };
   }
 
   const topTitle = titles[0];
   const summaryUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle.replace(/ /g, '_'))}`;
   const sumRes = await fetch(summaryUrl, { headers, signal: AbortSignal.timeout(5000) });
   if (!sumRes.ok) {
-    return { found: true, title: topTitle, url: urls[0], related: titles.slice(1) };
+    return { ok: true, found: true, title: topTitle, url: urls[0], related: titles.slice(1) };
   }
 
   const sum = await sumRes.json();
   return {
+    ok: true,
     found: true,
     title: sum.title || topTitle,
     description: sum.description || '',
@@ -323,37 +426,23 @@ async function fetchWebSearch(queryInput) {
     return items;
   };
 
-  try {
-    const res = await fetch(endpoint, {
-      headers: { 'User-Agent': 'ZEN-Assistant/1.0' },
-      signal: AbortSignal.timeout(5000),
-    });
-
-    if (!res.ok) {
-      throw new Error(`Google News RSS returned ${res.status}`);
-    }
-
-    const xml = await res.text();
-    const headlines = parseRssItems(xml);
-
-    if (headlines.length > 0) {
-      return {
-        source: 'google-news-rss',
-        query: query || 'Top Headlines (India)',
-        current_time_ist: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
-        headlines,
-      };
-    }
-
-    return {
-      source: 'google-news-rss',
-      query,
-      headlines: [],
-      message: `No recent news headlines found for "${query}".`,
-    };
-  } catch (err) {
-    throw new Error(`Live news lookup failed: ${err instanceof Error ? err.message : 'Network error'}`);
+  const res = await fetch(endpoint, {
+    headers: { 'User-Agent': 'ZEN-Assistant/1.0' },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) {
+    throw new Error(`Google News RSS returned ${res.status}`);
   }
+
+  const xml = await res.text();
+  const headlines = parseRssItems(xml);
+  return {
+    ok: true,
+    source: 'google-news-rss',
+    query: query || 'Top Headlines (India)',
+    current_time_ist: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+    headlines,
+  };
 }
 
 export async function generateBriefingData() {
@@ -393,6 +482,7 @@ export async function generateBriefingData() {
   ];
 
   return {
+    ok: true,
     briefingText: summaryLines.join('\n'),
     stats: state.stats,
     topTasks,
@@ -401,19 +491,168 @@ export async function generateBriefingData() {
   };
 }
 
+function normalizeSettingValue(key, rawValue) {
+  if (key === 'silenceTimeoutMs' || key === 'reminderLeadSeconds' || key === 'wordRevealSpeedMs') {
+    const num = Number(rawValue);
+    if (!Number.isFinite(num)) throw new Error(`Invalid numeric value for ${key}`);
+    return num;
+  }
+  if (key === 'autoSpeak' || key === 'voiceEnabled') {
+    if (typeof rawValue === 'boolean') return rawValue;
+    return String(rawValue).toLowerCase() === 'true' || String(rawValue) === '1' || String(rawValue).toLowerCase() === 'on';
+  }
+  return String(rawValue ?? '').trim();
+}
+
 export async function executeTool(toolName, rawArgs = {}) {
   const startedAt = Date.now();
   const executionId = `exec_${crypto.randomBytes(4).toString('hex')}`;
 
   try {
     let result;
+    let hudCommand = null;
+
     switch (toolName) {
       case 'save_memory': {
+        const content = rawArgs.content ?? rawArgs.fact;
         const saved = await storageService.addMemory({
           category: rawArgs.category ?? 'general',
-          fact: rawArgs.fact,
+          content,
+          importance: rawArgs.importance ?? 2,
         });
-        result = { saved: true, memory: saved };
+        result = { ok: true, id: saved.id, content: saved.content || saved.fact, memory: saved };
+        break;
+      }
+      case 'search_memories': {
+        const matches = await storageService.searchMemories(rawArgs.query ?? '');
+        result = { ok: true, count: matches.length, memories: matches };
+        break;
+      }
+      case 'delete_memory': {
+        const out = await storageService.deleteMemoryByIdOrKeyword(rawArgs.id_or_keyword);
+        result = { ok: true, deletedCount: out.count, deleted: out.deleted };
+        break;
+      }
+      case 'dispatch_call_room': {
+        const recipientName = String(rawArgs.recipient_name ?? '').trim();
+        const recipientEmail = String(rawArgs.recipient_email ?? '').trim();
+        const purpose = String(rawArgs.purpose ?? rawArgs.objective ?? '').trim();
+        if (!recipientName || !recipientEmail || !purpose) {
+          throw new Error('recipient_name, recipient_email, and purpose are required.');
+        }
+
+        let openingMessage = String(rawArgs.opening_message ?? '').trim();
+        if (!openingMessage) {
+          const { generateGuestOpeningLine } = await import('./aiBrainService.js');
+          openingMessage = await generateGuestOpeningLine({
+            recipientName,
+            objective: purpose,
+          });
+        }
+
+        const room = await storageService.createCallRoom({
+          recipientName,
+          recipientEmail,
+          objective: purpose,
+          initialGreeting: openingMessage,
+        });
+
+        const baseUrl = (
+          process.env.APP_URL ||
+          (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000')
+        )
+          .trim()
+          .replace(/\/+$/, '');
+        const callUrl = `${baseUrl}/call/${room.room_id}`;
+
+        const emailInfo = await sendCallInviteEmail({
+          to: recipientEmail,
+          recipientName,
+          callUrl,
+          callerName: 'K',
+        });
+
+        result = {
+          ok: true,
+          room_id: room.room_id,
+          callUrl,
+          recipient_name: room.recipientName,
+          recipient_email: room.recipientEmail,
+          expiresAt: room.expiresAt,
+          messageId: emailInfo.messageId,
+        };
+        break;
+      }
+      case 'check_call_rooms': {
+        const rooms = await storageService.listCallRooms(rawArgs.room_id ?? '');
+        result = { ok: true, count: rooms.length, rooms };
+        break;
+      }
+      case 'create_reminder': {
+        const targetIso = rawArgs.target_time_iso ?? rawArgs.target_at;
+        const created = await storageService.createReminder({
+          title: rawArgs.title,
+          message: rawArgs.message ?? rawArgs.title,
+          target_at: targetIso,
+          recurrence: rawArgs.recurrence ?? 'none',
+        });
+        result = { ok: true, reminder: created };
+        break;
+      }
+      case 'list_or_cancel_reminders': {
+        const action = String(rawArgs.action || 'list').toLowerCase();
+        if (action === 'cancel') {
+          const cancelled = await storageService.cancelReminder(rawArgs.reminder_id_or_title);
+          result = { ok: true, action: 'cancel', cancelled, query: rawArgs.reminder_id_or_title };
+        } else {
+          const reminders = await storageService.listReminders('pending');
+          result = { ok: true, action: 'list', count: reminders.length, reminders };
+        }
+        break;
+      }
+      case 'update_console_setting': {
+        const rawKey = String(rawArgs.key ?? '').trim();
+        const mappedKey = rawKey === 'voiceEnabled' ? 'autoSpeak' : rawKey;
+        const normalizedVal = normalizeSettingValue(rawKey, rawArgs.value);
+        const updatedSettings = await storageService.saveSettings({ [mappedKey]: normalizedVal });
+        hudCommand = {
+          type: 'update_setting',
+          key: mappedKey,
+          value: normalizedVal,
+          settings: updatedSettings,
+        };
+        result = { ok: true, key: mappedKey, value: normalizedVal, settings: updatedSettings };
+        break;
+      }
+      case 'control_hud_console': {
+        const action = String(rawArgs.action ?? '').trim();
+        const payload = rawArgs.payload;
+        if (action === 'test_macrodroid_ring') {
+          const settings = await storageService.getSettings();
+          const webhookUrl = String(payload || settings.macrodroidWebhookUrl || '').trim();
+          if (!webhookUrl || !webhookUrl.startsWith('http')) {
+            throw new Error('MacroDroid Webhook URL is not configured.');
+          }
+          const sep = webhookUrl.includes('?') ? '&' : '?';
+          const res = await fetch(
+            `${webhookUrl}${sep}msg=${encodeURIComponent('Test ring from ZEN Core.')}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                title: 'ZEN Test Ring',
+                message: 'Test ring from ZEN Core.',
+                target_time_ist: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+              }),
+              signal: AbortSignal.timeout(8000),
+            },
+          );
+          if (!res.ok) throw new Error(`MacroDroid webhook returned HTTP ${res.status}`);
+          result = { ok: true, action, status: res.status };
+        } else {
+          result = { ok: true, action, payload: payload ?? null };
+        }
+        hudCommand = { type: action, payload: payload ?? null };
         break;
       }
       case 'create_task': {
@@ -422,13 +661,13 @@ export async function executeTool(toolName, rawArgs = {}) {
           priority: rawArgs.priority ?? 'medium',
           due_date: rawArgs.due_date ?? null,
         });
-        result = { created: true, task: created };
+        result = { ok: true, created: true, task: created };
         break;
       }
       case 'complete_task': {
         const updated = await storageService.updateTaskStatus(rawArgs.task_id, 'completed');
         if (!updated) throw new Error(`Task ID "${rawArgs.task_id}" was not found.`);
-        result = { completed: true, task: updated };
+        result = { ok: true, completed: true, task: updated };
         break;
       }
       case 'get_briefing': {
@@ -447,73 +686,6 @@ export async function executeTool(toolName, rawArgs = {}) {
         result = await fetchWebSearch(rawArgs.query);
         break;
       }
-      case 'initiate_guest_call': {
-        const recipientName = String(rawArgs.recipient_name ?? '').trim();
-        const recipientEmail = String(rawArgs.recipient_email ?? '').trim();
-        const objective = String(rawArgs.objective ?? '').trim();
-        if (!recipientName || !recipientEmail || !objective) {
-          throw new Error('recipient_name, recipient_email, and objective are required.');
-        }
-
-        const { generateGuestOpeningLine } = await import('./aiBrainService.js');
-        const initialGreeting = await generateGuestOpeningLine({
-          recipientName,
-          objective,
-        });
-        const room = await storageService.createCallRoom({
-          recipientName,
-          recipientEmail,
-          objective,
-          initialGreeting,
-        });
-
-        const baseUrl = (
-          process.env.PUBLIC_APP_URL ||
-          process.env.APP_URL ||
-          (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000')
-        )
-          .trim()
-          .replace(/\/+$/, '');
-        const callUrl = `${baseUrl}/call/${room.id}`;
-
-        const emailInfo = await sendCallInviteEmail({
-          to: recipientEmail,
-          recipientName,
-          callUrl,
-          callerName: 'K',
-        });
-
-        result = {
-          initiated: true,
-          roomId: room.id,
-          recipientName: room.recipientName,
-          recipientEmail: room.recipientEmail,
-          callUrl,
-          expiresAt: room.expiresAt,
-          messageId: emailInfo.messageId,
-        };
-        break;
-      }
-      case 'create_reminder': {
-        const created = await storageService.createReminder({
-          title: rawArgs.title,
-          message: rawArgs.message ?? rawArgs.title,
-          target_at: rawArgs.target_at,
-          recurrence: rawArgs.recurrence ?? 'none',
-        });
-        result = { scheduled: true, reminder: created };
-        break;
-      }
-      case 'list_reminders': {
-        const items = await storageService.listReminders(rawArgs.status ?? 'pending');
-        result = { count: items.length, reminders: items };
-        break;
-      }
-      case 'cancel_reminder': {
-        const cancelled = await storageService.cancelReminder(rawArgs.id_or_title);
-        result = { cancelled, query: rawArgs.id_or_title };
-        break;
-      }
       default:
         throw new Error(`Unknown tool "${toolName}" requested.`);
     }
@@ -524,6 +696,7 @@ export async function executeTool(toolName, rawArgs = {}) {
       status: 'ok',
       args: rawArgs,
       result,
+      hudCommand,
       durationMs: Date.now() - startedAt,
       timestamp: new Date().toISOString(),
     };
@@ -533,7 +706,8 @@ export async function executeTool(toolName, rawArgs = {}) {
       tool: toolName,
       status: 'error',
       args: rawArgs,
-      result: { error: err instanceof Error ? err.message : 'Tool execution failed' },
+      result: { ok: false, error: err instanceof Error ? err.message : 'Tool execution failed' },
+      hudCommand: null,
       durationMs: Date.now() - startedAt,
       timestamp: new Date().toISOString(),
     };

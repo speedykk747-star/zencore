@@ -10,6 +10,7 @@ import type {
 
 interface DataDrawerProps {
   isOpen: boolean;
+  requestedTab?: 'memories' | 'tasks' | 'settings' | null;
   onClose: () => void;
   state: StateSnapshot | null;
   isLoading: boolean;
@@ -46,6 +47,7 @@ function formatShortDate(iso: string): string {
 
 export function DataDrawer({
   isOpen,
+  requestedTab,
   onClose,
   state,
   isLoading,
@@ -63,6 +65,12 @@ export function DataDrawer({
   onDeleteMemory,
 }: DataDrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTab>('memories');
+
+  useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab);
+    }
+  }, [requestedTab]);
   const [taskFilter, setTaskFilter] = useState<TaskFilter>('pending');
   const [memoryCategory, setMemoryCategory] = useState<'all' | MemoryCategory>('all');
   const [memoryQuery, setMemoryQuery] = useState('');

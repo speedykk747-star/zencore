@@ -1,6 +1,6 @@
 import { FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Mic, Radio, Send, Volume2, VolumeX } from 'lucide-react';
-import type { ChatMessage, ViewMode } from '../types/zen';
+import { ChevronDown, ChevronRight, Mic, Radio, Send, Terminal, Volume2, VolumeX } from 'lucide-react';
+import type { ChatMessage, ToolLog, ViewMode } from '../types/zen';
 import { ToolExecutionCard } from './ToolExecutionCard';
 import { WordRevealText } from './WordRevealText';
 import { ZenVisualizer } from './ZenVisualizer';
@@ -55,6 +55,7 @@ export function CommandConsole({
   onToggleMute,
 }: CommandConsoleProps) {
   const [input, setInput] = useState('');
+  const [execLogExpanded, setExecLogExpanded] = useState(false);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const hudScrollRef = useRef<HTMLDivElement | null>(null);
   const [hudMaskStyle, setHudMaskStyle] = useState<string>('none');
@@ -93,6 +94,36 @@ export function CommandConsole({
     }
     return null;
   }, [messages]);
+
+  const latestExecLogs = useMemo(() => {
+    const logs = latestAssistantMessage?.tool_logs ?? [];
+    return logs.filter((l) => l.tool !== 'brain_router');
+  }, [latestAssistantMessage]);
+
+  function formatExecChip(log: ToolLog): string {
+    const ok = log.status === 'ok' && log.result?.ok !== false;
+    const prefix = ok ? '✓' : '✗';
+    if (!ok) {
+      const errMsg = typeof log.result?.error === 'string' ? log.result.error : 'ERR';
+      return `${prefix} ${log.tool} → ${errMsg.slice(0, 32)}`;
+    }
+    if (log.tool === 'dispatch_call_room' && typeof log.result?.room_id === 'string') {
+      return `${prefix} ${log.tool} → ${log.result.room_id}`;
+    }
+    if (log.tool === 'save_memory' && typeof log.result?.id === 'string') {
+      return `${prefix} ${log.tool} → #${log.result.id.slice(0, 6)}`;
+    }
+    if (log.tool === 'create_reminder' && log.result?.reminder && typeof (log.result.reminder as { id?: string }).id === 'string') {
+      return `${prefix} ${log.tool} → #${String((log.result.reminder as { id?: string }).id).slice(0, 6)}`;
+    }
+    if (log.tool === 'update_console_setting' && typeof log.result?.key === 'string') {
+      return `${prefix} ${log.tool} → ${log.result.key}`;
+    }
+    if (log.tool === 'control_hud_console' && typeof log.result?.action === 'string') {
+      return `${prefix} ${log.tool} → ${log.result.action}`;
+    }
+    return `${prefix} ${log.tool}`;
+  }
 
   useEffect(() => {
     if (viewMode !== 'hud') return;
@@ -156,6 +187,39 @@ export function CommandConsole({
             clapLevel={voiceState.clapLevel ?? 0}
             compact={!isHudMode}
           />
+
+          {/* Subtle Collapsible Monochrome SYS // EXEC LOG Badge */}
+          {isHudMode && latestExecLogs.length > 0 && !isSending && (
+            <div className="mt-3 w-full max-w-2xl px-3">
+              <div className="flex flex-col items-center">
+                <button
+                  type="button"
+                  onClick={() => setExecLogExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-2 border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-[10px] tracking-wider text-zinc-400 transition-colors hover:border-zinc-600 hover:text-zinc-200"
+                >
+                  <Terminal className="h-3 w-3 text-zinc-500" aria-hidden="true" />
+                  <span className="uppercase text-zinc-300">SYS // EXEC LOG</span>
+                  <span className="text-zinc-600">·</span>
+                  <span className="truncate max-w-[260px] text-zinc-400">
+                    {latestExecLogs.map(formatExecChip).join(' | ')}
+                  </span>
+                  {execLogExpanded ? (
+                    <ChevronDown className="h-3 w-3 text-zinc-500" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3 text-zinc-500" />
+                  )}
+                </button>
+
+                {execLogExpanded && (
+                  <div className="mt-2 w-full space-y-1.5 text-left">
+                    {latestExecLogs.map((log) => (
+                      <ToolExecutionCard key={log.id} log={log} />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Clean HUD Mode: Word-by-word reveal inside fixed-height scroll-fade viewport */}
           {isHudMode && (

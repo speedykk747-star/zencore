@@ -29,6 +29,7 @@ import type {
   CallRoomSnapshot,
   ChatMessage,
   FrontendSettings,
+  HudCommand,
   StateSnapshot,
   TaskStatus,
   ViewMode,
@@ -153,6 +154,7 @@ function OperatorHud() {
   const [settings, setSettings] = useState<FrontendSettings>(() => loadStoredSettings());
   const [viewMode, setViewMode] = useState<ViewMode>(() => loadStoredSettings().defaultViewMode);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'memories' | 'tasks' | 'settings' | null>(null);
 
   const [incomingCallTopic, setIncomingCallTopic] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -362,6 +364,57 @@ function OperatorHud() {
     await loadAuthStatus();
   }
 
+  const executeHudCommands = useCallback((commands: HudCommand[] = []) => {
+    for (const cmd of commands) {
+      if (!cmd || !cmd.type) continue;
+      switch (cmd.type) {
+        case 'open_settings':
+          setDrawerTab('settings');
+          setIsDrawerOpen(true);
+          break;
+        case 'close_settings':
+          setIsDrawerOpen(false);
+          break;
+        case 'open_memories':
+          setDrawerTab('memories');
+          setIsDrawerOpen(true);
+          break;
+        case 'open_reminders':
+        case 'open_calls':
+          setDrawerTab('tasks');
+          setIsDrawerOpen(true);
+          break;
+        case 'mute_voice':
+          setIsVoiceMuted(true);
+          voiceEngineRef.current?.stopSpeaking();
+          break;
+        case 'unmute_voice':
+          setIsVoiceMuted(false);
+          break;
+        case 'clear_chat':
+          setMessages([]);
+          break;
+        case 'update_setting':
+          if (cmd.settings && typeof cmd.settings === 'object') {
+            setSettings((prev) => {
+              const next = normalizeSettings({ ...prev, ...cmd.settings });
+              persistClientSettings(next);
+              return next;
+            });
+          } else if (cmd.key) {
+            setSettings((prev) => {
+              const next = normalizeSettings({ ...prev, [cmd.key as string]: cmd.value });
+              persistClientSettings(next);
+              return next;
+            });
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }, []);
+
   const handleSendMessage = useCallback(
     async (text: string) => {
       if (!sessionToken || !text.trim()) return;
@@ -415,6 +468,10 @@ function OperatorHud() {
           setViewMode('conversation');
         }
 
+        if (response.hudCommands && response.hudCommands.length > 0) {
+          executeHudCommands(response.hudCommands);
+        }
+
         const shouldMute = isMutedRef.current || !autoSpeakRef.current;
         voiceEngineRef.current?.speak(response.reply, shouldMute);
 
@@ -458,7 +515,7 @@ function OperatorHud() {
         setIsSending(false);
       }
     },
-    [sessionToken, messages, refreshState, highlightNewRecords],
+    [sessionToken, messages, refreshState, highlightNewRecords, executeHudCommands],
   );
 
   latestSendRef.current = handleSendMessage;
@@ -755,7 +812,11 @@ function OperatorHud() {
 
           <DataDrawer
             isOpen={isDrawerOpen}
-            onClose={() => setIsDrawerOpen(false)}
+            requestedTab={drawerTab}
+            onClose={() => {
+              setIsDrawerOpen(false);
+              setDrawerTab(null);
+            }}
             state={stateSnapshot}
             isLoading={isLoadingState}
             error={stateError}

@@ -4,7 +4,17 @@ import { createClient } from '@supabase/supabase-js';
 const VALID_PRIORITIES = new Set(['high', 'medium', 'low']);
 const VALID_CATEGORIES = new Set(['preferences', 'work', 'personal', 'system', 'general']);
 
-const dbUrl = (process.env.DB_URL || '').trim();
+function normalizeDbUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return '';
+  }
+}
+
+const dbUrl = normalizeDbUrl(process.env.DB_URL);
 const dbKey = (process.env.DB_SERVICE_KEY || '').trim();
 const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
@@ -207,6 +217,57 @@ export async function deleteMemory(memoryId) {
     .eq('id', cleanId);
   if (error) throw new Error(`Supabase deleteMemory failed: ${error.message}`);
   return (count ?? 0) > 0;
+}
+
+export async function searchMemories(query = '') {
+  const db = requireSupabase();
+  const cleanQuery = String(query ?? '').trim();
+
+  let req = db
+    .from('zen_memories')
+    .select('*')
+    .order('importance', { ascending: false })
+    .order('created_at', { ascending: false })
+    .limit(25);
+
+  if (cleanQuery) {
+    req = req.ilike('content', `%${cleanQuery}%`);
+  }
+
+  const { data, error } = await req;
+  if (error) throw new Error(`Supabase searchMemories failed: ${error.message}`);
+  return (data ?? []).map(mapMemoryRow).filter(Boolean);
+}
+
+export async function deleteMemoryByIdOrKeyword(idOrKeyword) {
+  const db = requireSupabase();
+  const clean = String(idOrKeyword ?? '').trim();
+  if (!clean) throw new Error('id_or_keyword is required.');
+
+  if (clean === CORE_PERSONA_MEMORY.id || clean.startsWith('sys_')) {
+    throw new Error('Core system personality memory is locked and cannot be erased.');
+  }
+
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
+  if (isUuid) {
+    const { data, error } = await db
+      .from('zen_memories')
+      .delete()
+      .eq('id', clean)
+      .select();
+    if (error) throw new Error(`Supabase deleteMemoryByIdOrKeyword failed: ${error.message}`);
+    const deleted = (data ?? []).map(mapMemoryRow).filter(Boolean);
+    return { count: deleted.length, deleted };
+  }
+
+  const { data, error } = await db
+    .from('zen_memories')
+    .delete()
+    .ilike('content', `%${clean}%`)
+    .select();
+  if (error) throw new Error(`Supabase deleteMemoryByIdOrKeyword failed: ${error.message}`);
+  const deleted = (data ?? []).map(mapMemoryRow).filter(Boolean);
+  return { count: deleted.length, deleted };
 }
 
 // --- Global Settings (`zen_settings`) ---
@@ -565,6 +626,23 @@ export async function getLatestCallRoom() {
     .maybeSingle();
   if (error) throw new Error(`Supabase getLatestCallRoom failed: ${error.message}`);
   return data ? mapCallRoomRow(data) : null;
+}
+
+export async function listCallRooms(roomId = '') {
+  const db = requireSupabase();
+  const cleanId = String(roomId ?? '').trim();
+  if (cleanId) {
+    const single = await getCallRoom(cleanId);
+    return single ? [single] : [];
+  }
+
+  const { data, error } = await db
+    .from('zen_call_rooms')
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(10);
+  if (error) throw new Error(`Supabase listCallRooms failed: ${error.message}`);
+  return (data ?? []).map(mapCallRoomRow).filter(Boolean);
 }
 
 // --- Scheduled Reminders (`reminders`) ---

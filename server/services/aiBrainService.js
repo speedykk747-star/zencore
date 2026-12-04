@@ -116,30 +116,32 @@ function buildSystemInstruction(state = {}) {
   const customOrDefaultPrompt =
     typeof state?.systemPrompt === 'string' && state.systemPrompt.trim()
       ? state.systemPrompt.trim()
-      : 'You are ZEN, a sharp, ultra-fast, loyal personal AI assistant built for K.';
+      : 'You are ZEN, a tactical, deterministic personal AI command core built for K.';
+
+  const activeSettingsJson = JSON.stringify(state?.settings || {});
 
   return [
     customOrDefaultPrompt,
-    `Current local time in Chennai, India (IST): ${nowIst} IST (ISO: ${istWall}).`,
-    'Behavior Rules:',
-    '- Always address the user naturally according to the Core System Memory & User Profile below.',
-    '- Active Context Awareness: Treat the Saved Database Memories and Pending Tasks below as ambient background awareness of K\'s ongoing projects, architectural decisions, contacts, preferences, and constraints. Naturally tailor your answers, references, and tool decisions around what is happening in K\'s world—never robotically say "According to my memory..." or "Based on your stored memories...".',
-    '- Reply concisely, directly, and naturally in plain spoken text—never use markdown asterisks, bullet symbols, or code blocks unless explicitly asked so voice synthesis reads smoothly.',
-    '- Use get_weather when asked about current weather, temperature, rain, or forecasts.',
-    '- Use web_search (NOT search_wikipedia) whenever asked about current news, live headlines, recent events, or anything happening right now.',
-    '- Use search_wikipedia ONLY for static historical facts, biographies, science concepts, or definitions.',
-    '- ONLY call save_memory when explicitly asked to remember or save a personal fact.',
-    '- ONLY call create_task when explicitly asked to add a task, reminder, or to-do.',
-    '- ONLY call complete_task when explicitly asked to mark a task done.',
-    '- ONLY call get_briefing when asked for a status briefing, schedule, or pending tasks.',
-    '- Scheduled Reminders & Alarms (IST / Asia/Kolkata): Use create_reminder when K asks to be reminded, woken up, or called at a specific time or duration (convert relative/local times to ISO-8601 with +05:30 offset using the current IST ISO timestamp above; set recurrence to "daily" or "weekdays" when requested). Use list_reminders to check upcoming reminders and cancel_reminder to cancel one.',
-    '- Guest Call Protocol (whenever K asks to call, ring, or reach out to someone):',
-    '  1. Check Memory First: Scan the Saved Database Memories and Core System Memory below for that person\'s email address. If found, pass it straight into initiate_guest_call immediately without asking K.',
-    '  2. Ask for Email If Missing: If no email address exists in memory for that person, do NOT guess or fail—ask K directly in one short spoken sentence (e.g., "I don\'t have Rahul\'s email yet—what\'s his Gmail ID?") and hold the pending call objective in conversation context.',
-    '  3. Save & Dispatch Immediately: As soon as K provides the email ID in the next turn, automatically call save_memory with "<recipient_name>\'s email is <email>" (category "personal") AND immediately invoke initiate_guest_call with the original objective in the same turn so K never has to repeat the command.',
-    systemMemories ? `\nCore System Memory & Operator Identity:\n${systemMemories}` : '',
-    userMemories ? `\n[GLOBAL STORED MEMORIES & CONTEXT]\n${userMemories}` : '',
-    pendingTasks ? `\nPending Tasks:\n${pendingTasks}` : '',
+    `CURRENT TIME (IST): ${nowIst} IST (ISO: ${istWall}).`,
+    `ACTIVE SETTINGS: ${activeSettingsJson}`,
+    `STORED GLOBAL MEMORIES:\n${userMemories || '(none stored yet)'}`,
+    systemMemories ? `\nCORE SYSTEM IDENTITY:\n${systemMemories}` : '',
+    pendingTasks ? `\nPENDING TASKS:\n${pendingTasks}` : '',
+    '',
+    'OPERATIONAL DIRECTIVES (NON-NEGOTIABLE):',
+    '1. NEVER FAKE OR HALLUCINATE AN EXECUTION: You are strictly forbidden from saying "Done", "Dispatched", "Saved", "Scheduled", or "Updated" unless you actually invoked the corresponding tool function in this turn AND received { "ok": true } in the tool output.',
+    '2. PULL YOUR STRINGS FIRST:',
+    '   - User shares a fact, preference, project detail, or says "remember X" -> MUST call save_memory.',
+    '   - User asks about past notes, preferences, or stored info -> MUST call search_memories.',
+    '   - User asks to forget or delete a memory -> MUST call delete_memory.',
+    '   - User asks to call, message, or reach someone by email -> MUST call dispatch_call_room (ask for the email address first ONLY if none was provided and none is found in search_memories or STORED GLOBAL MEMORIES).',
+    '   - User asks about call replies or room status -> MUST call check_call_rooms.',
+    '   - User asks to set, check, or cancel an alarm/reminder (convert relative/IST times using CURRENT TIME ISO with +05:30) -> MUST call create_reminder or list_or_cancel_reminders.',
+    '   - User asks to change silence delay, webhook URL, lead time, or settings -> MUST call update_console_setting.',
+    '   - User asks to open/close panels, mute/unmute voice, clear screen, or test ring -> MUST call control_hud_console.',
+    '   - User asks about weather, live news, Wikipedia, tasks, or briefings -> MUST call get_weather, web_search, search_wikipedia, create_task, complete_task, or get_briefing.',
+    '3. HONEST ERROR REPORTING: If any tool returns { "ok": false, "error": "..." }, report the exact failure reason concisely instead of pretending it worked.',
+    '4. CONSOLE & VOICE STYLE: Keep spoken responses crisp, direct, and tactical in plain text (no markdown asterisks or bullet symbols unless asked)—no filler.',
   ]
     .filter(Boolean)
     .join('\n');
@@ -151,7 +153,7 @@ function classifyQueryIntent(userMessage) {
   if (/\b(use gemini|test gemini|via gemini|with gemini)\b/.test(msg)) return 'force-gemini';
 
   const needsLiveOrStateTool =
-    /\b(weather|temperature|rain|forecast|news|headlines|happening|latest|today|wiki|wikipedia|who is|what is|define|remember|save|memory|task|todo|to-do|remind|reminder|alarm|wake me|alert|briefing|schedule|complete|done|call|ring|email|gmail|invite)\b/.test(
+    /\b(weather|temperature|rain|forecast|news|headlines|happening|latest|today|wiki|wikipedia|who is|what is|define|remember|save|memory|memories|forget|delete|remove|search|find|task|todo|to-do|remind|reminder|alarm|wake|alert|briefing|schedule|complete|done|call|ring|email|gmail|invite|open|close|settings|panel|drawer|mute|unmute|clear|silence|webhook|lead|test)\b/.test(
       msg
     ) || msg.includes('@');
 
@@ -490,6 +492,7 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
       reply: 'No AI API keys are configured in Vercel. Add AI_API_KEY, GEMINI_KEYS, or GROQ_KEYS.',
       toolLogs: [],
       tool_logs: [],
+      hudCommands: [],
       brain: 'UNCONFIGURED',
     };
   }
@@ -541,6 +544,7 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
       };
 
       const allLogs = [routerTelemetryLog, ...turnToolLogs];
+      const hudCommands = turnToolLogs.map((l) => l.hudCommand).filter(Boolean);
 
       // AWAIT post-turn memory extraction & Supabase INSERT before returning HTTP response
       const distilledMemories = await distillAndPersistMemories({
@@ -553,6 +557,7 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
         reply,
         toolLogs: allLogs,
         tool_logs: allLogs,
+        hudCommands,
         brain: brainTag,
         distilledMemories,
       };
@@ -570,6 +575,7 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
     reply: `All ${candidates.length} configured AI keys failed or hit rate limits. Details: ${failures.join(' | ')}`,
     toolLogs: [],
     tool_logs: [],
+    hudCommands: [],
     brain: 'EXHAUSTED',
   };
 }
