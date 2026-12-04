@@ -297,56 +297,52 @@ export function createApiApp() {
   });
 
   // Public Guest Call Room API (no operator auth — scoped strictly to roomId)
-  app.get('/api/call/:roomId', async (req, res) => {
+  async function handleGetCallRoom(req, res) {
     try {
       const room = await storageService.getCallRoom(req.params.roomId);
       if (!room) {
-        return res.status(404).json({ error: 'Call room not found.' });
+        return res.status(404).json({ error: 'Room not found.' });
       }
-      if (room.status === 'expired' || room.status === 'completed') {
-        return res.status(410).json({
-          error:
-            room.status === 'expired'
-              ? 'This call room has expired.'
-              : 'This call has already ended.',
-          status: room.status,
-          recipientName: room.recipientName,
-        });
-      }
-      return res.json({
+      return res.status(200).json({
+        room_id: room.room_id,
+        recipient_name: room.recipientName,
         recipientName: room.recipientName,
-        status: room.status,
+        purpose: room.purpose,
+        opening_message: room.initialGreeting,
         initialGreeting: room.initialGreeting,
+        status: room.status,
+        messages: room.messages,
+        expires_at: room.expiresAt,
       });
     } catch (err) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load call room.',
       });
     }
-  });
+  }
 
-  app.post('/api/call/:roomId/answer', async (req, res) => {
+  async function handleAnswerCallRoom(req, res) {
     try {
       const room = await storageService.markCallRoomActive(req.params.roomId);
       if (!room) {
-        return res.status(404).json({ error: 'Call room not found.' });
+        return res.status(404).json({ error: 'Room not found.' });
       }
-      return res.json({ status: room.status });
+      return res.json({ status: room.status, room_id: room.room_id });
     } catch (err) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to mark call active.',
       });
     }
-  });
+  }
 
-  app.post('/api/call/:roomId/turn', async (req, res) => {
+  async function handleCallRoomTurn(req, res) {
     try {
       const roomId = req.params.roomId;
       const room = await storageService.getCallRoom(roomId);
       if (!room) {
-        return res.status(404).json({ error: 'Call room not found.' });
+        return res.status(404).json({ error: 'Room not found.' });
       }
-      if (room.status === 'expired' || room.status === 'completed') {
+      if (room.status === 'expired' || room.status === 'completed' || room.status === 'ended') {
         return res.status(410).json({
           error:
             room.status === 'expired'
@@ -401,7 +397,14 @@ export function createApiApp() {
         error: err instanceof Error ? err.message : 'Failed to process guest call turn.',
       });
     }
-  });
+  }
+
+  app.get('/api/call/:roomId', handleGetCallRoom);
+  app.get('/api/calls/:roomId', handleGetCallRoom);
+  app.post('/api/call/:roomId/answer', handleAnswerCallRoom);
+  app.post('/api/calls/:roomId/answer', handleAnswerCallRoom);
+  app.post('/api/call/:roomId/turn', handleCallRoomTurn);
+  app.post('/api/calls/:roomId/turn', handleCallRoomTurn);
 
   // MacroDroid Test Ring (authenticated HUD action)
   async function fireMacrodroidWebhook(baseUrl, { title, message, target_time_ist }) {

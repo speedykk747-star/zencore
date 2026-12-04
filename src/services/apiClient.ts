@@ -201,9 +201,13 @@ export async function fetchLatestCallRoom(
 }
 
 export async function markGuestCallAnswered(roomId: string): Promise<void> {
-  await fetch(`/api/call/${encodeURIComponent(roomId)}/answer`, {
+  const res = await fetch(`/api/calls/${encodeURIComponent(roomId)}/answer`, {
     method: 'POST',
-  }).catch(() => undefined);
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(typeof data?.error === 'string' ? data.error : `Answer failed (${res.status})`);
+  }
 }
 
 export async function testMacrodroidRingApi(
@@ -222,21 +226,42 @@ export async function testMacrodroidRingApi(
 }
 
 export interface GuestCallRoomMeta {
+  room_id: string;
   recipientName: string;
-  status: 'ringing' | 'active' | 'replied' | 'completed' | 'expired';
+  purpose?: string;
+  status: string;
   initialGreeting: string;
+  messages: Array<{ role: string; content: string; timestamp?: string }>;
+  expires_at: string | null;
 }
 
 export async function fetchGuestCallRoom(roomId: string): Promise<GuestCallRoomMeta> {
-  const res = await fetch(`/api/call/${encodeURIComponent(roomId)}`);
-  return parseResponse<GuestCallRoomMeta>(res);
+  const res = await fetch(`/api/calls/${encodeURIComponent(roomId)}`);
+  const resData = await parseResponse<Record<string, any>>(res);
+  const raw = resData?.room ?? resData?.data ?? resData;
+  const messages = Array.isArray(raw?.messages) ? raw.messages : [];
+  return {
+    room_id: String(raw?.room_id ?? raw?.id ?? roomId),
+    recipientName: String(raw?.recipientName ?? raw?.recipient_name ?? 'Guest'),
+    purpose: typeof raw?.purpose === 'string' ? raw.purpose : '',
+    status: String(raw?.status || 'ringing').toLowerCase(),
+    initialGreeting: String(
+      raw?.initialGreeting ??
+        raw?.opening_message ??
+        messages?.[0]?.content ??
+        raw?.purpose ??
+        'Incoming call from ZEN.',
+    ),
+    messages,
+    expires_at: typeof raw?.expires_at === 'string' ? raw.expires_at : null,
+  };
 }
 
 export async function sendGuestCallTurn(
   roomId: string,
   payload: { message?: string; endCall?: boolean },
 ): Promise<{ reply: string; ended: boolean }> {
-  const res = await fetch(`/api/call/${encodeURIComponent(roomId)}/turn`, {
+  const res = await fetch(`/api/calls/${encodeURIComponent(roomId)}/turn`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

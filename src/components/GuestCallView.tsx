@@ -60,7 +60,26 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
       .then((meta) => {
         if (cancelled) return;
         setRoomMeta(meta);
-        setPhase(meta.status === 'active' ? 'ready' : 'ended');
+        const normStatus = (meta.status || 'ringing').toLowerCase();
+        const isTerminalStatus =
+          normStatus === 'ended' || normStatus === 'completed' || normStatus === 'expired';
+        const isExpiredTimestamp = Boolean(
+          meta.expires_at &&
+            !Number.isNaN(Date.parse(meta.expires_at)) &&
+            Date.parse(meta.expires_at) < Date.now(),
+        );
+
+        if (isTerminalStatus || isExpiredTimestamp) {
+          setPhase('ended');
+        } else if (normStatus === 'active' || normStatus === 'replied') {
+          const lastAssistant = [...meta.messages]
+            .reverse()
+            .find((m) => m.role === 'assistant');
+          setZenLine(lastAssistant?.content || meta.initialGreeting);
+          setPhase('active');
+        } else {
+          setPhase('ready');
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -251,8 +270,12 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
 
     setPhase('active');
     phaseRef.current = 'active';
-    void markGuestCallAnswered(roomId);
-    speakLine(roomMeta.initialGreeting, false);
+    void markGuestCallAnswered(roomId).catch(() => {});
+
+    const opening =
+      roomMeta.initialGreeting ||
+      `Hey ${roomMeta.recipientName}, this is ZEN calling on behalf of K. ${roomMeta.purpose || ''}`.trim();
+    speakLine(opening, false);
   }
 
   async function handleEndCall() {
@@ -325,10 +348,13 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
           )}
 
           {phase === 'ready' && roomMeta && (
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <p className="font-mono text-xs tracking-widest uppercase text-zinc-300">
-                VOICE LINK FOR {roomMeta.recipientName}
+                INCOMING CALL FOR {roomMeta.recipientName}
               </p>
+              {roomMeta.purpose && (
+                <p className="text-xs text-zinc-400">{roomMeta.purpose}</p>
+              )}
               <p className="text-xs text-zinc-500">
                 Tap Answer Call to enable microphone and audio.
               </p>
