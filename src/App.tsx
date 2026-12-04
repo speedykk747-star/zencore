@@ -164,22 +164,21 @@ function OperatorHud() {
     });
     engine.updateVoiceSettings({
       voiceName: settings.voiceName,
-      rate: settings.speechRate,
-      pitch: settings.speechPitch,
+      rate: settings.speechRate !== DEFAULT_SETTINGS.speechRate ? settings.speechRate : undefined,
+      pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
     });
     voiceEngineRef.current = engine;
 
     return () => {
-      engine.armWakeMode(false);
-      engine.stopSpeaking();
+      engine.dispose();
     };
   }, []);
 
   useEffect(() => {
     voiceEngineRef.current?.updateVoiceSettings({
       voiceName: settings.voiceName,
-      rate: settings.speechRate,
-      pitch: settings.speechPitch,
+      rate: settings.speechRate !== DEFAULT_SETTINGS.speechRate ? settings.speechRate : undefined,
+      pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
     });
     try {
       window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));

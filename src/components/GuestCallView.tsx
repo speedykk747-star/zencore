@@ -1,7 +1,12 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, Phone, PhoneOff, Send } from 'lucide-react';
 import { fetchGuestCallRoom, sendGuestCallTurn, type GuestCallRoomMeta } from '../services/apiClient';
-import { hydrateZenVoices, speakWithZenVoice } from '../services/voiceEngine';
+import {
+  cancelZenSpeech,
+  hydrateZenVoices,
+  resolveConsistentMaleVoice,
+  speakWithZenVoice,
+} from '../services/voiceEngine';
 import { WordRevealText } from './WordRevealText';
 import { ZenVisualizer } from './ZenVisualizer';
 
@@ -36,6 +41,7 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
   // Hydrate ZEN voices immediately on page load
   useEffect(() => {
     const cleanup = hydrateZenVoices();
+    void resolveConsistentMaleVoice();
     const SpeechRec =
       typeof window !== 'undefined' &&
       ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
@@ -68,9 +74,7 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
     } catch {
       // Ignore
     }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    cancelZenSpeech();
     setIsListening(false);
     setIsSpeaking(false);
   }, []);
@@ -187,7 +191,11 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
           if (endAfterSpeak || phaseRef.current === 'ended') {
             setPhase('ended');
           } else if (phaseRef.current === 'active') {
-            startListening();
+            window.setTimeout(() => {
+              if (phaseRef.current === 'active' && !isSpeakingRef.current && !isThinkingRef.current) {
+                startListening();
+              }
+            }, 150);
           }
         },
       });
@@ -223,10 +231,8 @@ export function GuestCallView({ roomId }: GuestCallViewProps) {
   async function handleAnswerCall() {
     if (!roomMeta) return;
 
-    // Trigger voice hydration inside the click gesture for mobile/desktop browsers
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.getVoices();
-    }
+    // Trigger async male voice resolution inside the click gesture for mobile/desktop browsers
+    void resolveConsistentMaleVoice();
 
     // Unlock microphone permission cleanly on user gesture
     if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {

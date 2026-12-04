@@ -1,28 +1,160 @@
 export const ZEN_DEFAULT_VOICE_SETTINGS = {
-  rate: 1.03,
-  pitch: 0.92,
+  rate: 1.04,
+  pitch: 0.95,
 };
+
+const FEMALE_EXCLUSION_REGEX =
+  /female|zira|hazel|samantha|victoria|karen|moira|tessa|lekha|veena|susan|heera|kalpana|aria|jenny|natasha|sonia|libby|google us english$/i;
+
+const PRIORITY_MALE_NAMES = [
+  'Microsoft Guy Online (Natural)',
+  'Microsoft Christopher Online (Natural)',
+  'Microsoft Andrew Online (Natural)',
+  'Microsoft David',
+  'Google UK English Male',
+  'Daniel',
+  'Aaron',
+  'Rishi',
+  'Alex',
+  'Fred',
+  'Microsoft Ravi',
+  'Microsoft Prabhat',
+];
+
+const MALE_PERSONA_REGEX =
+  /male|guy|david|daniel|rishi|ravi|prabhat|andrew|christopher|arthur|oliver|george/i;
+
+const ENGLISH_LOCALE_REGEX = /^(en-GB|en-IN|en-US|en_GB|en_IN|en_US)/i;
+
+export interface ResolvedVoiceProfile {
+  voice: SpeechSynthesisVoice | null;
+  lang: string;
+  pitch: number;
+  rate: number;
+}
+
+function isExcludedFemaleVoice(v: SpeechSynthesisVoice): boolean {
+  return FEMALE_EXCLUSION_REGEX.test(v.name) || FEMALE_EXCLUSION_REGEX.test(v.voiceURI);
+}
+
+function computeTimbreProfile(voice: SpeechSynthesisVoice | null): {
+  pitch: number;
+  rate: number;
+} {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const name = voice?.name || '';
+  const lang = voice?.lang || '';
+
+  // Android / Mobile Chrome or en-GB Google voice
+  if (
+    /Android/i.test(ua) ||
+    /Google UK English/i.test(name) ||
+    (!voice && /en[-_]GB/i.test(lang))
+  ) {
+    return { pitch: 0.9, rate: 1.03 };
+  }
+
+  // Desktop Windows
+  if (
+    /Microsoft\s+(David|Guy|Andrew|Christopher|Ravi|Prabhat)/i.test(name) ||
+    /Windows/i.test(ua)
+  ) {
+    return { pitch: 0.96, rate: 1.05 };
+  }
+
+  // iOS / macOS
+  if (
+    /\b(Daniel|Aaron|Rishi|Alex|Fred)\b/i.test(name) ||
+    /Mac|iPhone|iPad|iPod/i.test(ua)
+  ) {
+    return { pitch: 0.95, rate: 1.04 };
+  }
+
+  return { pitch: 0.95, rate: 1.04 };
+}
 
 export function pickZenVoice(
   voices: SpeechSynthesisVoice[],
   customVoiceName = '',
 ): SpeechSynthesisVoice | null {
   if (!Array.isArray(voices) || voices.length === 0) return null;
+
   if (customVoiceName) {
     const custom = voices.find(
       (v) => v.name === customVoiceName || v.voiceURI === customVoiceName,
     );
     if (custom) return custom;
   }
-  return (
-    voices.find((v) => /Ryan.*Natural|Guy.*Natural|Prabhat.*Natural/i.test(v.name)) ||
-    voices.find((v) => /Google UK English Male/i.test(v.name)) ||
-    voices.find(
-      (v) => /en-GB|en-IN|en-US/i.test(v.lang) && /Male|Daniel|Rishi|Ravi/i.test(v.name),
-    ) ||
-    voices.find((v) => v.lang.startsWith('en')) ||
-    null
+
+  const eligible = voices.filter((v) => !isExcludedFemaleVoice(v));
+  if (eligible.length === 0) return null;
+
+  // 1. Exact high-clarity male voices in priority order
+  for (const target of PRIORITY_MALE_NAMES) {
+    const lowerTarget = target.toLowerCase();
+    const match = eligible.find((v) => v.name.toLowerCase().includes(lowerTarget));
+    if (match) return match;
+  }
+
+  // 2. Any English voice matching male persona keywords
+  const maleEnglish = eligible.find(
+    (v) =>
+      ENGLISH_LOCALE_REGEX.test(v.lang) &&
+      (MALE_PERSONA_REGEX.test(v.name) || MALE_PERSONA_REGEX.test(v.voiceURI)),
   );
+  if (maleEnglish) return maleEnglish;
+
+  // 3. Android Chrome Locale Fallback: prefer en-GB / en_GB over en-US / en_US
+  const enGbVoice = eligible.find((v) => /^en[-_]GB/i.test(v.lang));
+  if (enGbVoice) return enGbVoice;
+
+  const enInVoice = eligible.find((v) => /^en[-_]IN/i.test(v.lang));
+  if (enInVoice) return enInVoice;
+
+  // Only return a generic English voice if there are multiple eligible voices;
+  // if a privacy browser exposes only 1 generic default voice, prefer lang='en-GB' fallback.
+  if (eligible.length > 1) {
+    const enVoice = eligible.find((v) => /^en/i.test(v.lang));
+    if (enVoice) return enVoice;
+  }
+
+  return null;
+}
+
+export async function resolveConsistentMaleVoice(
+  customVoiceName = '',
+): Promise<ResolvedVoiceProfile> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return { voice: null, lang: 'en-GB', pitch: 0.95, rate: 1.04 };
+  }
+
+  let voices = window.speechSynthesis.getVoices();
+  if (voices.length === 0) {
+    voices = await new Promise<SpeechSynthesisVoice[]>((resolve) => {
+      let settled = false;
+      const done = (list: SpeechSynthesisVoice[]) => {
+        if (settled) return;
+        settled = true;
+        window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged);
+        resolve(list);
+      };
+      const onVoicesChanged = () => {
+        const loaded = window.speechSynthesis.getVoices();
+        if (loaded.length > 0) done(loaded);
+      };
+      window.speechSynthesis.addEventListener('voiceschanged', onVoicesChanged);
+      window.setTimeout(() => done(window.speechSynthesis.getVoices()), 600);
+    });
+  }
+
+  const voice = pickZenVoice(voices, customVoiceName);
+  const timbre = computeTimbreProfile(voice);
+  return {
+    voice,
+    lang: voice?.lang || 'en-GB',
+    pitch: timbre.pitch,
+    rate: timbre.rate,
+  };
 }
 
 export function hydrateZenVoices(
@@ -40,6 +172,51 @@ export function hydrateZenVoices(
   return () => {
     window.speechSynthesis.removeEventListener('voiceschanged', handleVoices);
   };
+}
+
+function splitSentencesUnderLimit(text: string, maxLen = 195): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+
+  const rawSentences = clean.match(/[^.!?]+(?:[.!?]+|$)/g) || [clean];
+  const chunks: string[] = [];
+
+  for (const raw of rawSentences) {
+    const sentence = raw.trim();
+    if (!sentence) continue;
+    if (sentence.length <= maxLen) {
+      chunks.push(sentence);
+      continue;
+    }
+    // Further split long sentences on commas or spaces
+    let remaining = sentence;
+    while (remaining.length > maxLen) {
+      let splitIdx = remaining.lastIndexOf(',', maxLen);
+      if (splitIdx < maxLen * 0.4) {
+        splitIdx = remaining.lastIndexOf(' ', maxLen);
+      }
+      if (splitIdx <= 0) {
+        splitIdx = maxLen;
+      } else {
+        splitIdx += 1;
+      }
+      chunks.push(remaining.slice(0, splitIdx).trim());
+      remaining = remaining.slice(splitIdx).trim();
+    }
+    if (remaining) chunks.push(remaining);
+  }
+
+  return chunks;
+}
+
+let activeSpeechGeneration = 0;
+
+export function cancelZenSpeech(): void {
+  activeSpeechGeneration += 1;
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
 }
 
 export function speakWithZenVoice(
@@ -64,30 +241,78 @@ export function speakWithZenVoice(
     return;
   }
 
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(clean);
-  const voices = window.speechSynthesis.getVoices();
-  const selected = pickZenVoice(voices, opts.voiceName || '');
-  if (selected) {
-    utterance.voice = selected;
-  }
-  utterance.rate =
-    typeof opts.rate === 'number' && Number.isFinite(opts.rate)
-      ? opts.rate
-      : ZEN_DEFAULT_VOICE_SETTINGS.rate;
-  utterance.pitch =
-    typeof opts.pitch === 'number' && Number.isFinite(opts.pitch)
-      ? opts.pitch
-      : ZEN_DEFAULT_VOICE_SETTINGS.pitch;
+  cancelZenSpeech();
+  const myGen = activeSpeechGeneration;
 
-  utterance.onstart = () => {
-    opts.onStart?.();
-  };
-  utterance.onend = utterance.onerror = () => {
-    opts.onEnd?.();
-  };
+  void (async () => {
+    const profile = await resolveConsistentMaleVoice(opts.voiceName || '');
+    if (myGen !== activeSpeechGeneration) return;
 
-  window.speechSynthesis.speak(utterance);
+    const chunks = splitSentencesUnderLimit(clean, 195);
+    if (chunks.length === 0) {
+      opts.onEnd?.();
+      return;
+    }
+
+    const effectiveRate =
+      typeof opts.rate === 'number' && Number.isFinite(opts.rate) ? opts.rate : profile.rate;
+    const effectivePitch =
+      typeof opts.pitch === 'number' && Number.isFinite(opts.pitch) ? opts.pitch : profile.pitch;
+
+    let started = false;
+    let index = 0;
+
+    const speakNext = () => {
+      if (myGen !== activeSpeechGeneration) return;
+      if (index >= chunks.length) {
+        opts.onEnd?.();
+        return;
+      }
+
+      const chunk = chunks[index];
+      index += 1;
+
+      const utterance = new SpeechSynthesisUtterance(chunk);
+      if (profile.voice) {
+        utterance.voice = profile.voice;
+      }
+      utterance.lang = profile.lang;
+      utterance.rate = effectiveRate;
+      utterance.pitch = effectivePitch;
+
+      let chunkSettled = false;
+      const fallbackMs = Math.max(4000, Math.round((chunk.length * 95) / effectiveRate) + 2500);
+      const stallTimer = window.setTimeout(() => {
+        if (chunkSettled || myGen !== activeSpeechGeneration) return;
+        chunkSettled = true;
+        speakNext();
+      }, fallbackMs);
+
+      utterance.onstart = () => {
+        if (myGen !== activeSpeechGeneration) return;
+        if (!started) {
+          started = true;
+          opts.onStart?.();
+        }
+      };
+
+      utterance.onend = utterance.onerror = () => {
+        if (chunkSettled) return;
+        chunkSettled = true;
+        window.clearTimeout(stallTimer);
+        if (myGen !== activeSpeechGeneration) return;
+        speakNext();
+      };
+
+      if (!started) {
+        started = true;
+        opts.onStart?.();
+      }
+      window.speechSynthesis.speak(utterance);
+    };
+
+    speakNext();
+  })();
 }
 
 export interface VoiceCallbacks {
@@ -186,8 +411,17 @@ class DoubleClapProcessor extends AudioWorkletProcessor {
 registerProcessor('double-clap-processor', DoubleClapProcessor);
 `;
 
+type SttEngineType = 'native' | 'moonshine' | 'halted';
+
 export class ZenVoiceEngine {
+  // 2-tier STT state machine
+  private activeEngine: SttEngineType = 'native';
+  private hasEverSucceededNative = false;
+  private isEngineCurrentlyRunning = false;
   private recognition: any = null;
+  private moonshineMic: any = null;
+  private moonshineLoading = false;
+
   private isWakeArmed = false;
   private isAwakeCapturing = false;
   private isSpeaking = false;
@@ -199,53 +433,95 @@ export class ZenVoiceEngine {
   private clapLevel = 0;
   private clapCount = 0;
 
-  // Speech capture & debounce state
+  // Speech capture & 600ms debounce state
   private committedBuffer = '';
   private latestLiveText = '';
   private silenceTimer: number | null = null;
-  private readonly silenceDelayMs = 2400;
+  private readonly silenceDelayMs = 600;
+  private watchdogTimer: number | null = null;
+  private visibilityHandler: (() => void) | null = null;
+
   private callbacks: VoiceCallbacks;
-  private preferredVoice: SpeechSynthesisVoice | null = null;
   private customVoiceName: string = '';
-  private speechRate: number = ZEN_DEFAULT_VOICE_SETTINGS.rate;
-  private speechPitch: number = ZEN_DEFAULT_VOICE_SETTINGS.pitch;
+  private speechRate: number | undefined = undefined;
+  private speechPitch: number | undefined = undefined;
 
   constructor(callbacks: VoiceCallbacks) {
     this.callbacks = callbacks;
-    this.initVoiceSelection();
-    this.initSpeechRecognition();
+    void resolveConsistentMaleVoice();
+    this.initNativeRecognition();
     this.bindUserGestureAudioUnlock();
+    this.startWatchdogAndVisibility();
   }
 
   private bindUserGestureAudioUnlock() {
     if (typeof window === 'undefined') return;
     const unlock = () => {
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
-        this.audioCtx.resume().catch(() => { });
+        this.audioCtx.resume().catch(() => {});
       }
     };
     window.addEventListener('pointerdown', unlock, { passive: true });
     window.addEventListener('keydown', unlock, { passive: true });
   }
 
-  private initVoiceSelection() {
-    hydrateZenVoices((voices) => {
-      this.preferredVoice = pickZenVoice(voices, this.customVoiceName);
-    });
+  private startWatchdogAndVisibility() {
+    if (typeof window === 'undefined') return;
+
+    this.watchdogTimer = window.setInterval(() => {
+      if (
+        this.isAwakeCapturing &&
+        !this.isSpeaking &&
+        !this.isEngineCurrentlyRunning &&
+        this.activeEngine !== 'halted'
+      ) {
+        this.startActiveSttEngine();
+      }
+    }, 4000);
+
+    this.visibilityHandler = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        this.isAwakeCapturing &&
+        !this.isSpeaking &&
+        !this.isEngineCurrentlyRunning &&
+        this.activeEngine !== 'halted'
+      ) {
+        this.startActiveSttEngine();
+      }
+    };
+    document.addEventListener('visibilitychange', this.visibilityHandler);
   }
 
-  private initSpeechRecognition() {
+  private initNativeRecognition() {
     if (typeof window === 'undefined') return;
     const SpeechRec =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRec) return;
+
+    if (!SpeechRec) {
+      void this.switchToMoonshine('SpeechRecognition API unavailable');
+      return;
+    }
 
     const rec = new SpeechRec();
     rec.continuous = true;
     rec.interimResults = true;
     rec.lang = 'en-US';
 
+    rec.onspeechstart = () => {
+      if (this.activeEngine !== 'native') return;
+      this.hasEverSucceededNative = true;
+      this.isEngineCurrentlyRunning = true;
+    };
+
+    rec.onstart = () => {
+      if (this.activeEngine !== 'native') return;
+      this.isEngineCurrentlyRunning = true;
+    };
+
     rec.onresult = (event: any) => {
+      if (this.activeEngine !== 'native') return;
+      this.hasEverSucceededNative = true;
       if (this.isSpeaking || !this.isAwakeCapturing) return;
 
       let finalChunk = '';
@@ -274,45 +550,194 @@ export class ZenVoiceEngine {
 
       this.latestLiveText = fullLive;
       this.callbacks.onTranscriptUpdate(fullLive);
-      this.resetSilenceTimer();
+
+      if (finalChunk.trim() && this.committedBuffer) {
+        // Commit immediately on isFinal without waiting for Chrome's extra lag
+        this.commitCapturedCommand();
+      } else if (fullLive) {
+        this.resetSilenceTimer();
+      }
     };
 
     rec.onend = () => {
-      // Only keep SpeechRecognition alive while actively capturing a command—never during idle clap standby
+      if (this.activeEngine !== 'native') return;
+      this.isEngineCurrentlyRunning = false;
       if (this.isAwakeCapturing && !this.isSpeaking) {
         window.setTimeout(() => {
-          if (!this.isAwakeCapturing || this.isSpeaking) return;
+          if (this.activeEngine !== 'native' || !this.isAwakeCapturing || this.isSpeaking) {
+            return;
+          }
           try {
             rec.start();
-          } catch { }
-        }, 80);
+          } catch {
+            // Ignore InvalidStateError
+          }
+        }, 150);
       } else {
         this.emitState();
       }
     };
 
     rec.onerror = (e: any) => {
-      if (e.error === 'no-speech' || e.error === 'aborted') return;
-      console.warn('[ZEN Voice] Recognition warning:', e.error);
+      if (this.activeEngine !== 'native') return;
+      const errCode = String(e?.error || '');
+      if (errCode === 'no-speech' || errCode === 'aborted') return;
+
+      const isHardFail =
+        errCode === 'service-not-allowed' ||
+        errCode === 'language-not-supported' ||
+        (errCode === 'network' &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === true &&
+          !this.hasEverSucceededNative);
+
+      if (isHardFail) {
+        void this.switchToMoonshine(`native error: ${errCode}`);
+      }
     };
 
     this.recognition = rec;
+  }
+
+  private async switchToMoonshine(reason: string) {
+    if (this.activeEngine !== 'native') return;
+    console.info('[ZEN Voice] Failing over to Moonshine WASM STT:', reason);
+
+    // Tear down native engine completely so both engines can never run simultaneously
+    if (this.recognition) {
+      this.recognition.onspeechstart = null;
+      this.recognition.onstart = null;
+      this.recognition.onresult = null;
+      this.recognition.onerror = null;
+      this.recognition.onend = null;
+      try {
+        this.recognition.abort();
+      } catch {
+        // Ignore
+      }
+      this.recognition = null;
+    }
+
+    this.activeEngine = 'moonshine';
+    this.isEngineCurrentlyRunning = false;
+
+    if (this.isAwakeCapturing && !this.isSpeaking) {
+      await this.ensureMoonshineStarted();
+    }
+  }
+
+  private async ensureMoonshineStarted() {
+    if (this.activeEngine !== 'moonshine' || this.moonshineLoading) return;
+    if (this.moonshineMic) {
+      try {
+        this.moonshineMic.mute(false);
+        if (!this.moonshineMic.isRunning) {
+          await this.moonshineMic.start();
+        }
+        this.isEngineCurrentlyRunning = true;
+      } catch {
+        this.isEngineCurrentlyRunning = false;
+      }
+      return;
+    }
+
+    this.moonshineLoading = true;
+    try {
+      const { MicTranscriber, ModelArch } = await import('@moonshine-ai/moonshine-wasm');
+      if (this.activeEngine !== 'moonshine') return;
+
+      const mic = new MicTranscriber()
+        .language('en')
+        .modelArch(ModelArch.Tiny)
+        .onText((text: string) => {
+          if (this.activeEngine !== 'moonshine') return;
+          if (this.isSpeaking || !this.isAwakeCapturing) return;
+          const fullLive = [this.committedBuffer, String(text || '').trim()]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+          this.latestLiveText = fullLive;
+          this.callbacks.onTranscriptUpdate(fullLive);
+          if (fullLive) this.resetSilenceTimer();
+        })
+        .onLine((line: { text?: string }) => {
+          if (this.activeEngine !== 'moonshine') return;
+          if (this.isSpeaking || !this.isAwakeCapturing) return;
+          const lineText = String(line?.text || '').trim();
+          if (!lineText) return;
+          this.committedBuffer = [this.committedBuffer, lineText].filter(Boolean).join(' ').trim();
+          this.latestLiveText = this.committedBuffer;
+          this.callbacks.onTranscriptUpdate(this.committedBuffer);
+          this.commitCapturedCommand();
+        })
+        .onError((err: Error) => {
+          if (this.activeEngine !== 'moonshine') return;
+          console.warn('[ZEN Voice] Moonshine STT error:', err.message);
+          this.isEngineCurrentlyRunning = false;
+        });
+
+      await mic.load();
+      if (this.activeEngine !== 'moonshine') {
+        mic.close();
+        return;
+      }
+      this.moonshineMic = mic;
+      if (this.isAwakeCapturing && !this.isSpeaking) {
+        await mic.start();
+        this.isEngineCurrentlyRunning = true;
+      }
+    } catch (err) {
+      console.warn('[ZEN Voice] Failed to initialize Moonshine STT:', err);
+      this.activeEngine = 'halted';
+      this.isEngineCurrentlyRunning = false;
+    } finally {
+      this.moonshineLoading = false;
+    }
+  }
+
+  private startActiveSttEngine() {
+    if (this.isSpeaking || !this.isAwakeCapturing) return;
+    if (this.activeEngine === 'native' && this.recognition) {
+      try {
+        this.recognition.start();
+        this.isEngineCurrentlyRunning = true;
+      } catch {
+        // Ignore InvalidStateError if already started
+      }
+    } else if (this.activeEngine === 'moonshine') {
+      void this.ensureMoonshineStarted();
+    }
+  }
+
+  private stopActiveSttEngine() {
+    if (this.activeEngine === 'native' && this.recognition) {
+      try {
+        this.recognition.abort();
+      } catch {
+        // Ignore
+      }
+    } else if (this.activeEngine === 'moonshine' && this.moonshineMic) {
+      try {
+        this.moonshineMic.mute(true);
+        void this.moonshineMic.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    this.isEngineCurrentlyRunning = false;
   }
 
   // Starts exclusive, off-main-thread AudioWorklet double-clap listener
   private async startDoubleClapListener() {
     if (this.micStream && this.audioCtx) {
       if (this.audioCtx.state === 'suspended') {
-        await this.audioCtx.resume().catch(() => { });
+        await this.audioCtx.resume().catch(() => {});
       }
       return;
     }
 
     try {
-      // Ensure SpeechRecognition is completely off so Windows doesn't clamp mic into voice-call AGC mode
-      try {
-        this.recognition?.abort();
-      } catch { }
+      this.stopActiveSttEngine();
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -337,7 +762,6 @@ export class ZenVoiceEngine {
 
       const source = ctx.createMediaStreamSource(stream);
 
-      // Band-pass filter (1.0 kHz – 5.0 kHz) isolates crisp hand claps & blocks fan/traffic rumble
       const bandPass = ctx.createBiquadFilter();
       bandPass.type = 'bandpass';
       bandPass.frequency.value = 2300;
@@ -363,7 +787,6 @@ export class ZenVoiceEngine {
         }
       };
 
-      // Keep worklet graph active via silent zero-gain sink so Chromium never suspends audio rendering
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
 
@@ -389,7 +812,7 @@ export class ZenVoiceEngine {
       this.micStream = null;
     }
     if (this.audioCtx) {
-      this.audioCtx.close().catch(() => { });
+      this.audioCtx.close().catch(() => {});
       this.audioCtx = null;
     }
     this.clapLevel = 0;
@@ -403,42 +826,44 @@ export class ZenVoiceEngine {
     this.committedBuffer = '';
     this.latestLiveText = '';
     this.playActivationChime();
-
-    try {
-      this.recognition?.start();
-    } catch { }
-
+    this.startActiveSttEngine();
     this.emitState();
-    this.resetSilenceTimer();
+    this.resetSilenceTimer(2400); // Initial grace window before user starts speaking
   }
 
-  private resetSilenceTimer() {
+  private resetSilenceTimer(delayMs = this.silenceDelayMs) {
     if (this.silenceTimer) window.clearTimeout(this.silenceTimer);
     this.silenceTimer = window.setTimeout(() => {
-      const command = (this.committedBuffer || this.latestLiveText).trim();
-      this.committedBuffer = '';
-      this.latestLiveText = '';
-      this.isAwakeCapturing = false;
-      this.callbacks.onTranscriptUpdate('');
+      this.commitCapturedCommand();
+    }, delayMs);
+  }
 
-      // Immediately release SpeechRecognition back to exclusive double-clap standby
-      try {
-        this.recognition?.abort();
-      } catch { }
-      this.emitState();
+  private commitCapturedCommand() {
+    if (this.silenceTimer) {
+      window.clearTimeout(this.silenceTimer);
+      this.silenceTimer = null;
+    }
 
-      if (!command) return;
+    const command = (this.committedBuffer || this.latestLiveText).trim();
+    this.committedBuffer = '';
+    this.latestLiveText = '';
+    this.isAwakeCapturing = false;
+    this.callbacks.onTranscriptUpdate('');
 
-      if (SLEEP_COMMAND_REGEX.test(command)) {
-        void this.armWakeMode(false);
-        this.speak('Wake mode off, K.', false, false);
-        return;
-      }
+    this.stopActiveSttEngine();
+    this.emitState();
 
-      if (command.length > 1) {
-        this.callbacks.onFinalCommand(command);
-      }
-    }, this.silenceDelayMs);
+    if (!command) return;
+
+    if (SLEEP_COMMAND_REGEX.test(command)) {
+      void this.armWakeMode(false);
+      this.speak('Wake mode off, K.', false, false);
+      return;
+    }
+
+    if (command.length > 1) {
+      this.callbacks.onFinalCommand(command);
+    }
   }
 
   public async armWakeMode(enable: boolean) {
@@ -448,9 +873,7 @@ export class ZenVoiceEngine {
       this.committedBuffer = '';
       this.latestLiveText = '';
       if (this.silenceTimer) window.clearTimeout(this.silenceTimer);
-      try {
-        this.recognition?.abort();
-      } catch { }
+      this.stopActiveSttEngine();
       this.stopDoubleClapListener();
     } else {
       await this.startDoubleClapListener();
@@ -485,27 +908,34 @@ export class ZenVoiceEngine {
 
     if (muted || !clean) {
       if (reopenFollowUp && this.isWakeArmed) {
-        this.wakeForCommand();
+        window.setTimeout(() => {
+          if (this.isWakeArmed && !this.isSpeaking) this.wakeForCommand();
+        }, 150);
       }
       return;
     }
 
     speakWithZenVoice(clean, {
-      voiceName: this.customVoiceName || this.preferredVoice?.name || '',
+      voiceName: this.customVoiceName,
       rate: this.speechRate,
       pitch: this.speechPitch,
       muted: false,
       onStart: () => {
         this.isSpeaking = true;
-        try {
-          this.recognition?.abort();
-        } catch { }
+        this.stopActiveSttEngine();
         this.emitState();
       },
       onEnd: () => {
         this.isSpeaking = false;
         if (reopenFollowUp && this.isWakeArmed) {
-          this.wakeForCommand();
+          // 150ms echo-prevention cooldown before re-arming mic
+          window.setTimeout(() => {
+            if (this.isWakeArmed && !this.isSpeaking) {
+              this.wakeForCommand();
+            } else {
+              this.emitState();
+            }
+          }, 150);
         } else {
           this.emitState();
         }
@@ -514,10 +944,23 @@ export class ZenVoiceEngine {
   }
 
   public stopSpeaking() {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    cancelZenSpeech();
     this.isSpeaking = false;
+  }
+
+  public dispose() {
+    if (this.watchdogTimer) {
+      window.clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+    void this.armWakeMode(false);
+    this.stopSpeaking();
+    this.moonshineMic?.close();
+    this.moonshineMic = null;
   }
 
   private playActivationChime() {
