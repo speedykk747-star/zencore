@@ -254,26 +254,27 @@ async function fetchEdgeTtsBlob(
   text: string,
   voice: string,
   signal: AbortSignal,
-): Promise<Blob | null> {
-  try {
-    const res = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voice: voice || 'en-GB-RyanNeural' }),
-      signal,
-    });
-    if (!res.ok) return null;
-    const blob = await res.blob();
-    return blob.size > 0 ? blob : null;
-  } catch {
-    return null;
+): Promise<Blob> {
+  const res = await fetch('/api/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, voice: voice || 'en-GB-RyanNeural' }),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(`TTS HTTP ${res.status}`);
   }
+  const blob = await res.blob();
+  if (blob.size === 0) {
+    throw new Error('TTS route returned empty audio blob');
+  }
+  return blob;
 }
 
-function playAudioBlob(blob: Blob, signal: AbortSignal): Promise<boolean> {
-  return new Promise((resolve) => {
+function playAudioBlob(blob: Blob, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
     if (signal.aborted) {
-      resolve(false);
+      resolve();
       return;
     }
     const url = URL.createObjectURL(blob);
@@ -281,7 +282,7 @@ function playAudioBlob(blob: Blob, signal: AbortSignal): Promise<boolean> {
     activeAudioEl = audio;
     activeAudioUrl = url;
 
-    const cleanup = (ok: boolean) => {
+    const cleanup = () => {
       audio.onended = null;
       audio.onerror = null;
       if (activeAudioEl === audio) activeAudioEl = null;
@@ -291,12 +292,20 @@ function playAudioBlob(blob: Blob, signal: AbortSignal): Promise<boolean> {
       } else {
         URL.revokeObjectURL(url);
       }
-      resolve(ok);
     };
 
-    audio.onended = () => cleanup(true);
-    audio.onerror = () => cleanup(false);
-    audio.play().catch(() => cleanup(false));
+    audio.onended = () => {
+      cleanup();
+      resolve();
+    };
+    audio.onerror = () => {
+      cleanup();
+      reject(new Error('Audio element playback error'));
+    };
+    audio.play().catch((err) => {
+      cleanup();
+      reject(err instanceof Error ? err : new Error('Audio playback rejected'));
+    });
   });
 }
 
@@ -388,37 +397,36 @@ export function speakWithZenVoice(
     for (let i = 0; i < chunks.length; i++) {
       if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
 
-      const blob = await prefetchPromises[i];
-      if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+      try {
+        const blob = await prefetchPromises[i];
+        if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+        await playAudioBlob(blob, controller.signal);
+      } catch (err) {
+        if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+        console.warn('TTS route failed, falling back:', err);
 
-      if (blob) {
-        const played = await playAudioBlob(blob, controller.signal);
-        if (played) continue;
+        if (!fallbackProfile) {
+          fallbackProfile = await resolveConsistentMaleVoice(opts.voiceName || '');
+        }
+        if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+
+        const effectiveRate =
+          typeof opts.rate === 'number' && Number.isFinite(opts.rate)
+            ? opts.rate
+            : fallbackProfile.rate;
+        const effectivePitch =
+          typeof opts.pitch === 'number' && Number.isFinite(opts.pitch)
+            ? opts.pitch
+            : fallbackProfile.pitch;
+
+        await speakChunkNativeFallback(
+          chunks[i],
+          fallbackProfile,
+          effectiveRate,
+          effectivePitch,
+          myGen,
+        );
       }
-
-      // Silent fallback to window.speechSynthesis only on route/audio error
-      if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
-      if (!fallbackProfile) {
-        fallbackProfile = await resolveConsistentMaleVoice(opts.voiceName || '');
-      }
-      if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
-
-      const effectiveRate =
-        typeof opts.rate === 'number' && Number.isFinite(opts.rate)
-          ? opts.rate
-          : fallbackProfile.rate;
-      const effectivePitch =
-        typeof opts.pitch === 'number' && Number.isFinite(opts.pitch)
-          ? opts.pitch
-          : fallbackProfile.pitch;
-
-      await speakChunkNativeFallback(
-        chunks[i],
-        fallbackProfile,
-        effectiveRate,
-        effectivePitch,
-        myGen,
-      );
     }
 
     if (myGen === activeSpeechGeneration) {
@@ -1047,7 +1055,7 @@ export class ZenVoiceEngine {
   }
 
   public speak(text: string, muted = false, reopenFollowUp = true) {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (typeof window === 'undefined') return;
     this.stopSpeaking();
 
     const clean = text.replace(/[*#_`~]/g, '').trim();
