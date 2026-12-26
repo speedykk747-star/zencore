@@ -765,3 +765,104 @@ export async function scheduleNextRecurrence(reminder) {
     recurrence: reminder.recurrence,
   });
 }
+
+// --- Dual-Channel Dense Shorthand Memory (`zen_memory`) & Task Queue (`zen_tasks`) ---
+
+export async function getZenMemoryIndex() {
+  const db = requireSupabase();
+  const { data, error } = await db
+    .from('zen_memory')
+    .select('category, version, updated_at')
+    .order('category', { ascending: true });
+  if (error) throw new Error(`Supabase getZenMemoryIndex failed: ${error.message}`);
+  return data ?? [];
+}
+
+export async function getZenMemoryCategories(categories = ['identity', 'preferences', 'constraints']) {
+  const db = requireSupabase();
+  const cleanCats = (Array.isArray(categories) ? categories : [])
+    .map((c) => String(c || '').trim())
+    .filter(Boolean);
+  if (cleanCats.length === 0) return [];
+
+  const { data, error } = await db
+    .from('zen_memory')
+    .select('category, content, version, updated_at')
+    .in('category', cleanCats);
+  if (error) throw new Error(`Supabase getZenMemoryCategories failed: ${error.message}`);
+  return data ?? [];
+}
+
+export async function upsertZenMemory({ category, patch }) {
+  const db = requireSupabase();
+  const cleanCategory = String(category ?? '').trim().toLowerCase().slice(0, 80);
+  const cleanPatch = String(patch ?? '').trim().slice(0, 600);
+  if (!cleanCategory || !cleanPatch) {
+    throw new Error('category and patch are required for memory_update.');
+  }
+
+  const { data: existing } = await db
+    .from('zen_memory')
+    .select('content, version')
+    .eq('category', cleanCategory)
+    .maybeSingle();
+
+  const nextVersion = existing ? Number(existing.version || 1) + 1 : 1;
+  let mergedContent = cleanPatch;
+
+  if (existing?.content && !cleanPatch.includes(existing.content)) {
+    // Dense shorthand merge: preserve existing key=val tokens if patch is additive, capped to 800 chars
+    const existingTokens = existing.content.split(';').map((s) => s.trim()).filter(Boolean);
+    const patchTokens = cleanPatch.split(';').map((s) => s.trim()).filter(Boolean);
+    const tokenMap = new Map();
+    for (const tok of existingTokens) {
+      const eq = tok.indexOf('=');
+      if (eq > 0) tokenMap.set(tok.slice(0, eq).trim(), tok);
+      else tokenMap.set(tok, tok);
+    }
+    for (const tok of patchTokens) {
+      const eq = tok.indexOf('=');
+      if (eq > 0) tokenMap.set(tok.slice(0, eq).trim(), tok);
+      else tokenMap.set(tok, tok);
+    }
+    mergedContent = Array.from(tokenMap.values()).join('; ').slice(0, 800);
+  }
+
+  const { data, error } = await db
+    .from('zen_memory')
+    .upsert({
+      category: cleanCategory,
+      content: mergedContent,
+      version: nextVersion,
+      updated_at: new Date().toISOString(),
+    })
+    .select()
+    .single();
+  if (error) throw new Error(`Supabase upsertZenMemory failed: ${error.message}`);
+  return data;
+}
+
+export async function queueZenTask({ target_device = 'cloud', action, payload = {} }) {
+  const db = requireSupabase();
+  const cleanDevice = target_device === 'windows' ? 'windows' : 'cloud';
+  const cleanAction = String(action ?? '').trim().slice(0, 120);
+  if (!cleanAction) throw new Error('action is required for task_queue.');
+
+  const safePayload = payload && typeof payload === 'object' ? payload : { value: payload };
+  const nowIso = new Date().toISOString();
+
+  const { data, error } = await db
+    .from('zen_tasks')
+    .insert({
+      target_device: cleanDevice,
+      action: cleanAction,
+      payload: safePayload,
+      status: 'pending',
+      created_at: nowIso,
+      updated_at: nowIso,
+    })
+    .select()
+    .single();
+  if (error) throw new Error(`Supabase queueZenTask failed: ${error.message}`);
+  return data;
+}

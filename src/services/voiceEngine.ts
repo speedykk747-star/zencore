@@ -224,12 +224,124 @@ function splitSentencesUnderLimit(text: string, maxLen = 195): string[] {
 }
 
 let activeSpeechGeneration = 0;
+let activeTtsAbort: AbortController | null = null;
+let activeAudioEl: HTMLAudioElement | null = null;
+let activeAudioUrl: string | null = null;
 
 export function cancelZenSpeech(): void {
   activeSpeechGeneration += 1;
+  if (activeTtsAbort) {
+    activeTtsAbort.abort();
+    activeTtsAbort = null;
+  }
+  if (activeAudioEl) {
+    activeAudioEl.onended = null;
+    activeAudioEl.onerror = null;
+    activeAudioEl.pause();
+    activeAudioEl.src = '';
+    activeAudioEl = null;
+  }
+  if (activeAudioUrl) {
+    URL.revokeObjectURL(activeAudioUrl);
+    activeAudioUrl = null;
+  }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     window.speechSynthesis.cancel();
   }
+}
+
+async function fetchEdgeTtsBlob(
+  text: string,
+  voice: string,
+  signal: AbortSignal,
+): Promise<Blob | null> {
+  try {
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, voice: voice || 'en-GB-RyanNeural' }),
+      signal,
+    });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return blob.size > 0 ? blob : null;
+  } catch {
+    return null;
+  }
+}
+
+function playAudioBlob(blob: Blob, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(false);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    activeAudioEl = audio;
+    activeAudioUrl = url;
+
+    const cleanup = (ok: boolean) => {
+      audio.onended = null;
+      audio.onerror = null;
+      if (activeAudioEl === audio) activeAudioEl = null;
+      if (activeAudioUrl === url) {
+        URL.revokeObjectURL(url);
+        activeAudioUrl = null;
+      } else {
+        URL.revokeObjectURL(url);
+      }
+      resolve(ok);
+    };
+
+    audio.onended = () => cleanup(true);
+    audio.onerror = () => cleanup(false);
+    audio.play().catch(() => cleanup(false));
+  });
+}
+
+function speakChunkNativeFallback(
+  chunk: string,
+  profile: ResolvedVoiceProfile,
+  effectiveRate: number,
+  effectivePitch: number,
+  myGen: number,
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (
+      myGen !== activeSpeechGeneration ||
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window)
+    ) {
+      resolve();
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(chunk);
+    if (profile.voice) {
+      utterance.voice = profile.voice;
+    }
+    utterance.lang = profile.lang;
+    utterance.rate = effectiveRate;
+    utterance.pitch = effectivePitch;
+
+    let settled = false;
+    const fallbackMs = Math.max(4000, Math.round((chunk.length * 95) / effectiveRate) + 2500);
+    const stallTimer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    }, fallbackMs);
+
+    utterance.onend = utterance.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(stallTimer);
+      resolve();
+    };
+
+    window.speechSynthesis.speak(utterance);
+  });
 }
 
 export function speakWithZenVoice(
@@ -244,87 +356,74 @@ export function speakWithZenVoice(
   } = {},
 ): void {
   const clean = text.replace(/[*#_`~]/g, '').trim();
-  if (
-    typeof window === 'undefined' ||
-    !('speechSynthesis' in window) ||
-    opts.muted ||
-    !clean
-  ) {
+  if (typeof window === 'undefined' || opts.muted || !clean) {
     opts.onEnd?.();
     return;
   }
 
   cancelZenSpeech();
   const myGen = activeSpeechGeneration;
+  const controller = new AbortController();
+  activeTtsAbort = controller;
 
   void (async () => {
-    const profile = await resolveConsistentMaleVoice(opts.voiceName || '');
-    if (myGen !== activeSpeechGeneration) return;
-
     const chunks = splitSentencesUnderLimit(clean, 195);
-    if (chunks.length === 0) {
+    if (chunks.length === 0 || myGen !== activeSpeechGeneration) {
       opts.onEnd?.();
       return;
     }
 
-    const effectiveRate =
-      typeof opts.rate === 'number' && Number.isFinite(opts.rate) ? opts.rate : profile.rate;
-    const effectivePitch =
-      typeof opts.pitch === 'number' && Number.isFinite(opts.pitch) ? opts.pitch : profile.pitch;
+    // Pre-fetch all sentences in parallel so sentence 1 plays immediately while 2+ buffer
+    const edgeVoice =
+      opts.voiceName && /^[a-z]{2}-[A-Z]{2}-/.test(opts.voiceName)
+        ? opts.voiceName
+        : 'en-GB-RyanNeural';
+    const prefetchPromises = chunks.map((chunk) =>
+      fetchEdgeTtsBlob(chunk, edgeVoice, controller.signal),
+    );
 
-    let started = false;
-    let index = 0;
+    let fallbackProfile: ResolvedVoiceProfile | null = null;
+    opts.onStart?.();
 
-    const speakNext = () => {
-      if (myGen !== activeSpeechGeneration) return;
-      if (index >= chunks.length) {
-        opts.onEnd?.();
-        return;
+    for (let i = 0; i < chunks.length; i++) {
+      if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+
+      const blob = await prefetchPromises[i];
+      if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+
+      if (blob) {
+        const played = await playAudioBlob(blob, controller.signal);
+        if (played) continue;
       }
 
-      const chunk = chunks[index];
-      index += 1;
-
-      const utterance = new SpeechSynthesisUtterance(chunk);
-      if (profile.voice) {
-        utterance.voice = profile.voice;
+      // Silent fallback to window.speechSynthesis only on route/audio error
+      if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+      if (!fallbackProfile) {
+        fallbackProfile = await resolveConsistentMaleVoice(opts.voiceName || '');
       }
-      utterance.lang = profile.lang;
-      utterance.rate = effectiveRate;
-      utterance.pitch = effectivePitch;
+      if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
 
-      let chunkSettled = false;
-      const fallbackMs = Math.max(4000, Math.round((chunk.length * 95) / effectiveRate) + 2500);
-      const stallTimer = window.setTimeout(() => {
-        if (chunkSettled || myGen !== activeSpeechGeneration) return;
-        chunkSettled = true;
-        speakNext();
-      }, fallbackMs);
+      const effectiveRate =
+        typeof opts.rate === 'number' && Number.isFinite(opts.rate)
+          ? opts.rate
+          : fallbackProfile.rate;
+      const effectivePitch =
+        typeof opts.pitch === 'number' && Number.isFinite(opts.pitch)
+          ? opts.pitch
+          : fallbackProfile.pitch;
 
-      utterance.onstart = () => {
-        if (myGen !== activeSpeechGeneration) return;
-        if (!started) {
-          started = true;
-          opts.onStart?.();
-        }
-      };
+      await speakChunkNativeFallback(
+        chunks[i],
+        fallbackProfile,
+        effectiveRate,
+        effectivePitch,
+        myGen,
+      );
+    }
 
-      utterance.onend = utterance.onerror = () => {
-        if (chunkSettled) return;
-        chunkSettled = true;
-        window.clearTimeout(stallTimer);
-        if (myGen !== activeSpeechGeneration) return;
-        speakNext();
-      };
-
-      if (!started) {
-        started = true;
-        opts.onStart?.();
-      }
-      window.speechSynthesis.speak(utterance);
-    };
-
-    speakNext();
+    if (myGen === activeSpeechGeneration) {
+      opts.onEnd?.();
+    }
   })();
 }
 
@@ -433,6 +532,11 @@ export class ZenVoiceEngine {
   private isEngineCurrentlyRunning = false;
   private recognition: any = null;
   private moonshineMic: any = null;
+  private sttWorker: Worker | null = null;
+  private sttAudioCtx: AudioContext | null = null;
+  private sttStream: MediaStream | null = null;
+  private sttProcessor: ScriptProcessorNode | null = null;
+  private sttPcmBuffer: Float32Array[] = [];
   private moonshineLoading = false;
 
   private isWakeArmed = false;
@@ -641,66 +745,82 @@ export class ZenVoiceEngine {
 
   private async ensureMoonshineStarted() {
     if (this.activeEngine !== 'moonshine' || this.moonshineLoading) return;
-    if (this.moonshineMic) {
-      try {
-        this.moonshineMic.mute(false);
-        if (!this.moonshineMic.isRunning) {
-          await this.moonshineMic.start();
-        }
-        this.isEngineCurrentlyRunning = true;
-      } catch {
-        this.isEngineCurrentlyRunning = false;
+    if (this.sttWorker && this.sttAudioCtx) {
+      if (this.sttAudioCtx.state === 'suspended') {
+        await this.sttAudioCtx.resume().catch(() => {});
       }
+      this.isEngineCurrentlyRunning = true;
       return;
     }
 
     this.moonshineLoading = true;
     try {
-      const { MicTranscriber, ModelArch } = await import('@moonshine-ai/moonshine-wasm');
-      if (this.activeEngine !== 'moonshine') return;
+      const worker = new Worker(new URL('../workers/sttWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      this.sttWorker = worker;
 
-      const mic = new MicTranscriber()
-        .language('en')
-        .modelArch(ModelArch.Tiny)
-        .onText((text: string) => {
-          if (this.activeEngine !== 'moonshine') return;
-          if (this.isSpeaking || !this.isAwakeCapturing) return;
-          const fullLive = [this.committedBuffer, String(text || '').trim()]
-            .filter(Boolean)
-            .join(' ')
-            .trim();
-          this.latestLiveText = fullLive;
-          this.callbacks.onTranscriptUpdate(fullLive);
-          if (fullLive) this.resetSilenceTimer();
-        })
-        .onLine((line: { text?: string }) => {
-          if (this.activeEngine !== 'moonshine') return;
-          if (this.isSpeaking || !this.isAwakeCapturing) return;
-          const lineText = String(line?.text || '').trim();
-          if (!lineText) return;
-          this.committedBuffer = [this.committedBuffer, lineText].filter(Boolean).join(' ').trim();
+      worker.onmessage = (event: MessageEvent) => {
+        if (this.activeEngine !== 'moonshine') return;
+        const msg = event.data;
+        if (msg?.type === 'result' && typeof msg.text === 'string') {
+          const text = msg.text.trim();
+          if (!text || this.isSpeaking || !this.isAwakeCapturing) return;
+          this.committedBuffer = [this.committedBuffer, text].filter(Boolean).join(' ').trim();
           this.latestLiveText = this.committedBuffer;
           this.callbacks.onTranscriptUpdate(this.committedBuffer);
           this.commitCapturedCommand();
-        })
-        .onError((err: Error) => {
-          if (this.activeEngine !== 'moonshine') return;
-          console.warn('[ZEN Voice] Moonshine STT error:', err.message);
-          this.isEngineCurrentlyRunning = false;
-        });
+        }
+      };
 
-      await mic.load();
+      worker.postMessage({ type: 'load' });
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, sampleRate: 16000 },
+      });
       if (this.activeEngine !== 'moonshine') {
-        mic.close();
+        stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      this.moonshineMic = mic;
-      if (this.isAwakeCapturing && !this.isSpeaking) {
-        await mic.start();
-        this.isEngineCurrentlyRunning = true;
-      }
+
+      const ctx = new AudioContext({ sampleRate: 16000 });
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      let reqCounter = 0;
+
+      processor.onaudioprocess = (e) => {
+        if (this.activeEngine !== 'moonshine' || this.isSpeaking || !this.isAwakeCapturing) return;
+        const input = e.inputBuffer.getChannelData(0);
+        let rms = 0;
+        for (let i = 0; i < input.length; i++) rms += input[i] * input[i];
+        rms = Math.sqrt(rms / input.length);
+
+        if (rms > 0.015) {
+          this.sttPcmBuffer.push(new Float32Array(input));
+        } else if (this.sttPcmBuffer.length > 0) {
+          const totalLen = this.sttPcmBuffer.reduce((sum, arr) => sum + arr.length, 0);
+          if (totalLen >= 4800) {
+            const merged = new Float32Array(totalLen);
+            let offset = 0;
+            for (const chunk of this.sttPcmBuffer) {
+              merged.set(chunk, offset);
+              offset += chunk.length;
+            }
+            reqCounter += 1;
+            worker.postMessage({ type: 'transcribe', id: reqCounter, audio: merged }, [merged.buffer]);
+          }
+          this.sttPcmBuffer = [];
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(ctx.destination);
+      this.sttStream = stream;
+      this.sttAudioCtx = ctx;
+      this.sttProcessor = processor;
+      this.isEngineCurrentlyRunning = true;
     } catch (err) {
-      console.warn('[ZEN Voice] Failed to initialize Moonshine STT:', err);
+      console.warn('[ZEN Voice] Failed to initialize Moonshine ONNX worker:', err);
       this.activeEngine = 'halted';
       this.isEngineCurrentlyRunning = false;
     } finally {
@@ -729,12 +849,17 @@ export class ZenVoiceEngine {
       } catch {
         // Ignore
       }
-    } else if (this.activeEngine === 'moonshine' && this.moonshineMic) {
-      try {
-        this.moonshineMic.mute(true);
-        void this.moonshineMic.stop();
-      } catch {
-        // Ignore
+    } else if (this.activeEngine === 'moonshine') {
+      if (this.sttAudioCtx && this.sttAudioCtx.state === 'running') {
+        void this.sttAudioCtx.suspend().catch(() => {});
+      }
+      if (this.moonshineMic) {
+        try {
+          this.moonshineMic.mute(true);
+          void this.moonshineMic.stop();
+        } catch {
+          // Ignore
+        }
       }
     }
     this.isEngineCurrentlyRunning = false;
@@ -982,6 +1107,14 @@ export class ZenVoiceEngine {
     this.stopSpeaking();
     this.moonshineMic?.close();
     this.moonshineMic = null;
+    this.sttProcessor?.disconnect();
+    this.sttProcessor = null;
+    this.sttStream?.getTracks().forEach((t) => t.stop());
+    this.sttStream = null;
+    void this.sttAudioCtx?.close().catch(() => {});
+    this.sttAudioCtx = null;
+    this.sttWorker?.terminate();
+    this.sttWorker = null;
   }
 
   private playActivationChime() {

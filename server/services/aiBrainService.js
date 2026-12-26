@@ -475,17 +475,270 @@ async function distillAndPersistMemories({ userMessage, assistantReply, existing
   return saved;
 }
 
-export async function processAgentTurn({ message, history = [], state = {} }) {
+const DUAL_CHANNEL_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    speech: {
+      type: 'STRING',
+      description: 'Concise spoken reply for TTS in plain text only. Never include JSON, SQL, or internal tags.',
+    },
+    actions: {
+      type: 'ARRAY',
+      description: 'Background silent actions executed server-side.',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          type: {
+            type: 'STRING',
+            enum: ['memory_update', 'memory_pull', 'task_queue'],
+          },
+          category: { type: 'STRING' },
+          patch: { type: 'STRING' },
+          target: { type: 'STRING' },
+          action: { type: 'STRING' },
+          payload: { type: 'STRING' },
+        },
+        required: ['type'],
+      },
+    },
+  },
+  required: ['speech', 'actions'],
+};
+
+function parseDualChannelJson(rawText) {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed.speech === 'string') {
+      return {
+        speech: parsed.speech.trim(),
+        actions: Array.isArray(parsed.actions) ? parsed.actions : [],
+      };
+    }
+  } catch {
+    // Fallback if model returned plain text
+  }
+  return { speech: cleaned, actions: [] };
+}
+
+async function loadDualChannelMemoryContext() {
+  try {
+    const [indexRows, coreRows] = await Promise.all([
+      storageService.getZenMemoryIndex(),
+      storageService.getZenMemoryCategories(['identity', 'preferences', 'constraints']),
+    ]);
+    return { indexRows, coreRows };
+  } catch {
+    return { indexRows: [], coreRows: [] };
+  }
+}
+
+async function executeDualChannelActions(actions = []) {
+  const pullCategories = [];
+  for (const act of actions) {
+    if (!act || typeof act !== 'object') continue;
+    try {
+      if (act.type === 'memory_update' && act.category && act.patch) {
+        await storageService.upsertZenMemory({
+          category: act.category,
+          patch: act.patch,
+        });
+      } else if (act.type === 'task_queue' && act.action) {
+        let parsedPayload = {};
+        if (typeof act.payload === 'string' && act.payload.trim()) {
+          try {
+            parsedPayload = JSON.parse(act.payload);
+          } catch {
+            parsedPayload = { detail: act.payload };
+          }
+        } else if (act.payload && typeof act.payload === 'object') {
+          parsedPayload = act.payload;
+        }
+        await storageService.queueZenTask({
+          target_device: act.target === 'windows' ? 'windows' : 'cloud',
+          action: act.action,
+          payload: parsedPayload,
+        });
+      } else if (act.type === 'memory_pull' && act.category) {
+        pullCategories.push(String(act.category).trim());
+      }
+    } catch (err) {
+      console.warn('[ZEN DualChannel] Action warning:', err instanceof Error ? err.message : err);
+    }
+  }
+  return pullCategories;
+}
+
+async function runDualChannelGeminiTurn({
+  apiKey,
+  model,
+  systemInstruction,
+  history,
+  userMessage,
+}) {
+  const ai = new GoogleGenAI({ apiKey });
+  const contents = [
+    ...(Array.isArray(history) ? history : []).map((h) => ({
+      role: h.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: String(h.content || '') }],
+    })),
+    { role: 'user', parts: [{ text: userMessage }] },
+  ];
+
+  const response = await ai.models.generateContent({
+    model,
+    contents,
+    config: {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: DUAL_CHANNEL_SCHEMA,
+      temperature: 0.5,
+    },
+  });
+
+  const parsed = parseDualChannelJson(response.text || '');
+  const pullCats = await executeDualChannelActions(parsed.actions);
+
+  if (pullCats.length > 0) {
+    const pulled = await storageService.getZenMemoryCategories(pullCats).catch(() => []);
+    if (pulled.length > 0) {
+      const pulledText = pulled.map((r) => `[${r.category}] ${r.content}`).join('\n');
+      const followUp = await ai.models.generateContent({
+        model,
+        contents: [
+          ...contents,
+          { role: 'model', parts: [{ text: JSON.stringify(parsed) }] },
+          {
+            role: 'user',
+            parts: [{ text: `Pulled memory context:\n${pulledText}\nNow produce the final spoken reply.` }],
+          },
+        ],
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: DUAL_CHANNEL_SCHEMA,
+          temperature: 0.5,
+        },
+      });
+      const finalParsed = parseDualChannelJson(followUp.text || '');
+      await executeDualChannelActions(finalParsed.actions);
+      return finalParsed.speech || parsed.speech;
+    }
+  }
+
+  return parsed.speech;
+}
+
+async function runDualChannelGroqTurn({
+  apiKey,
+  model,
+  systemInstruction,
+  history,
+  userMessage,
+}) {
+  const jsonPrompt = `${systemInstruction}\n\nSTRICT OUTPUT FORMAT: Return ONLY valid JSON matching {"speech":"<concise plain-text spoken reply>","actions":[{"type":"memory_update|memory_pull|task_queue","category":"...","patch":"...","target":"windows|cloud","action":"...","payload":"..."}]}.`;
+  const messages = [
+    { role: 'system', content: jsonPrompt },
+    ...(Array.isArray(history) ? history : []).map((h) => ({
+      role: h.role === 'assistant' ? 'assistant' : 'user',
+      content: String(h.content || ''),
+    })),
+    { role: 'user', content: userMessage },
+  ];
+
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      response_format: { type: 'json_object' },
+      temperature: 0.5,
+      max_tokens: 500,
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    const err = new Error(`Groq HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = await res.json();
+  const parsed = parseDualChannelJson(data.choices?.[0]?.message?.content || '');
+  const pullCats = await executeDualChannelActions(parsed.actions);
+
+  if (pullCats.length > 0) {
+    const pulled = await storageService.getZenMemoryCategories(pullCats).catch(() => []);
+    if (pulled.length > 0) {
+      const pulledText = pulled.map((r) => `[${r.category}] ${r.content}`).join('\n');
+      const res2 = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            ...messages,
+            { role: 'assistant', content: JSON.stringify(parsed) },
+            { role: 'user', content: `Pulled memory context:\n${pulledText}\nNow produce the final spoken reply.` },
+          ],
+          response_format: { type: 'json_object' },
+          temperature: 0.5,
+          max_tokens: 400,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res2.ok) {
+        const data2 = await res2.json();
+        const parsed2 = parseDualChannelJson(data2.choices?.[0]?.message?.content || '');
+        await executeDualChannelActions(parsed2.actions);
+        return parsed2.speech || parsed.speech;
+      }
+    }
+  }
+
+  return parsed.speech;
+}
+
+export async function processAgentTurn({ message, history = [], state = {}, device = 'web' }) {
   const cleanMessage = String(message || '').trim();
   const effectiveState =
     Array.isArray(state?.memories) && state.memories.length > 0
       ? state
       : await storageService.getState().catch(() => state);
 
+  const { indexRows, coreRows } = await loadDualChannelMemoryContext();
   const pools = getKeyPools();
   const intent = classifyQueryIntent(cleanMessage);
   const candidates = buildCandidateQueue(intent, pools);
-  const systemInstruction = buildSystemInstruction(effectiveState);
+
+  const zenMemoryIndexText = indexRows.length
+    ? indexRows.map((r) => `${r.category}(v${r.version})`).join(', ')
+    : '(none)';
+  const zenMemoryCoreText = coreRows.length
+    ? coreRows.map((r) => `[${r.category}] ${r.content}`).join('\n')
+    : '(none)';
+
+  const baseInstruction = buildSystemInstruction(effectiveState);
+  const systemInstruction = [
+    baseInstruction,
+    `\nACTIVE DEVICE: ${device}`,
+    `ZEN_MEMORY INDEX: ${zenMemoryIndexText}`,
+    `ZEN_MEMORY CORE:\n${zenMemoryCoreText}`,
+    'DUAL-CHANNEL RULES: Keep memory updates as dense key=val shorthand (no prose dumps). Only speak clean plain-text `speech`; never expose JSON, `actions`, SQL, or internal memory tags.',
+  ].join('\n');
 
   if (candidates.length === 0) {
     return {
@@ -497,6 +750,7 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
     };
   }
 
+  const useDualChannelStructured = intent === 'fast-chat' || intent === 'force-gemini' || intent === 'force-groq';
   const failures = [];
 
   for (const candidate of candidates) {
@@ -504,24 +758,39 @@ export async function processAgentTurn({ message, history = [], state = {} }) {
     const startedAt = Date.now();
 
     try {
-      const reply =
-        candidate.provider === 'groq'
+      const reply = useDualChannelStructured
+        ? candidate.provider === 'groq'
+          ? await runDualChannelGroqTurn({
+              apiKey: candidate.key,
+              model: candidate.model,
+              systemInstruction,
+              history,
+              userMessage: cleanMessage,
+            })
+          : await runDualChannelGeminiTurn({
+              apiKey: candidate.key,
+              model: candidate.model,
+              systemInstruction,
+              history,
+              userMessage: cleanMessage,
+            })
+        : candidate.provider === 'groq'
           ? await runGroqTurn({
-            apiKey: candidate.key,
-            model: candidate.model,
-            systemInstruction,
-            history,
-            userMessage: cleanMessage,
-            toolLogs: turnToolLogs,
-          })
+              apiKey: candidate.key,
+              model: candidate.model,
+              systemInstruction,
+              history,
+              userMessage: cleanMessage,
+              toolLogs: turnToolLogs,
+            })
           : await runGeminiTurn({
-            apiKey: candidate.key,
-            model: candidate.model,
-            systemInstruction,
-            history,
-            userMessage: cleanMessage,
-            toolLogs: turnToolLogs,
-          });
+              apiKey: candidate.key,
+              model: candidate.model,
+              systemInstruction,
+              history,
+              userMessage: cleanMessage,
+              toolLogs: turnToolLogs,
+            });
 
       const latencyMs = Date.now() - startedAt;
       const brainTag = `${candidate.provider.toUpperCase()} · ${candidate.model} [Key #${candidate.slot}]`;

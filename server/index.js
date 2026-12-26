@@ -6,6 +6,7 @@ import * as storageService from './services/storageService.js';
 import * as aiBrainService from './services/aiBrainService.js';
 import { TOOL_SCHEMAS, executeTool } from './services/toolRegistry.js';
 import * as authService from './services/authService.js';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 
 /**
  * ZEN Core — Portable Express Backend
@@ -133,11 +134,21 @@ export function createApiApp() {
 
       // Fetch full live state from storageService (global zen_memories, tasks, zen_settings)
       const currentState = await storageService.getState();
+      const ua = String(req.headers['user-agent'] || '');
+      const detectedDevice =
+        req.body?.device === 'windows' || req.body?.device === 'android'
+          ? req.body.device
+          : /Android/i.test(ua)
+            ? 'android'
+            : /Windows/i.test(ua)
+              ? 'windows'
+              : 'web';
 
       const agentResult = await aiBrainService.processMessage({
         message: rawMessage.trim(),
         history: sanitizedHistory,
         state: currentState,
+        device: detectedDevice,
       });
 
       return res.json(agentResult);
@@ -295,6 +306,66 @@ export function createApiApp() {
       });
     }
   });
+
+  // Zero-Cost Server-Side TTS Endpoint (`msedge-tts`, streams `audio/mpeg`)
+  async function handleTtsStream(req, res) {
+    const rawText =
+      typeof req.body?.text === 'string'
+        ? req.body.text
+        : typeof req.query?.text === 'string'
+          ? req.query.text
+          : '';
+    const cleanText = rawText.replace(/[*#_`~]/g, '').trim().slice(0, 1200);
+    if (!cleanText) {
+      return res.status(400).json({ error: 'Text is required for TTS.' });
+    }
+
+    const voice =
+      typeof (req.body?.voice ?? req.query?.voice) === 'string' &&
+      String(req.body?.voice ?? req.query?.voice).trim()
+        ? String(req.body?.voice ?? req.query?.voice).trim()
+        : 'en-GB-RyanNeural';
+
+    let tts = null;
+    try {
+      tts = new MsEdgeTTS({ connectionTimeoutMs: 6000, synthesisTimeoutMs: 12000 });
+      await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      const { audioStream } = tts.toStream(cleanText);
+
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-store');
+
+      audioStream.on('error', (err) => {
+        console.warn('[ZEN TTS] Stream error:', err?.message || err);
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'TTS stream failed.' });
+        } else {
+          res.end();
+        }
+        tts?.close();
+      });
+
+      audioStream.on('end', () => {
+        tts?.close();
+      });
+
+      res.on('close', () => {
+        tts?.close();
+      });
+
+      audioStream.pipe(res);
+    } catch (err) {
+      tts?.close();
+      if (!res.headersSent) {
+        return res.status(502).json({
+          error: err instanceof Error ? err.message : 'TTS synthesis failed.',
+        });
+      }
+    }
+  }
+
+  app.post('/api/tts', handleTtsStream);
+  app.get('/api/tts', handleTtsStream);
 
   // Public Guest Call Room API (no operator auth — scoped strictly to roomId)
   async function handleGetCallRoom(req, res) {
