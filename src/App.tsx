@@ -56,7 +56,7 @@ const DEFAULT_SETTINGS: FrontendSettings = {
   wordRevealSpeedMs: 45,
   defaultViewMode: 'hud',
   silenceTimeoutMs: 1800,
-  sttMode: 'gemini',
+  sttMode: 'browser',
   macrodroidWebhookUrl: '',
   reminderLeadSeconds: 15,
 };
@@ -103,7 +103,8 @@ function normalizeSettings(raw: Partial<FrontendSettings> | null | undefined): F
       typeof raw.silenceTimeoutMs === 'number'
         ? Math.min(5000, Math.max(600, raw.silenceTimeoutMs))
         : DEFAULT_SETTINGS.silenceTimeoutMs,
-    sttMode: raw.sttMode === 'browser' ? 'browser' : 'gemini',
+    sttMode:
+      raw.sttMode === 'gemini' || raw.sttMode === 'moonshine' ? raw.sttMode : 'browser',
     macrodroidWebhookUrl:
       typeof raw.macrodroidWebhookUrl === 'string'
         ? raw.macrodroidWebhookUrl
@@ -184,6 +185,7 @@ function OperatorHud() {
     isListening: boolean;
     isWakeArmed: boolean;
     isAwakeCapturing: boolean;
+    isTranscribing?: boolean;
     isSpeaking: boolean;
     clapLevel?: number;
     clapCount?: number;
@@ -191,6 +193,7 @@ function OperatorHud() {
     isListening: false,
     isWakeArmed: false,
     isAwakeCapturing: false,
+    isTranscribing: false,
     isSpeaking: false,
     clapLevel: 0,
     clapCount: 0,
@@ -198,6 +201,8 @@ function OperatorHud() {
   const [liveTranscript, setLiveTranscript] = useState('');
 
   const voiceEngineRef = useRef<ZenVoiceEngine | null>(null);
+  const currentAbortControllerRef = useRef<AbortController | null>(null);
+  const activeRequestIdRef = useRef(0);
   const latestSendRef = useRef<(text: string) => Promise<void>>(async () => {});
   const isMutedRef = useRef(isVoiceMuted);
   isMutedRef.current = isVoiceMuted;
@@ -237,7 +242,7 @@ function OperatorHud() {
       pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
       silenceTimeoutMs: settings.silenceTimeoutMs,
     });
-    engine.setSttMode(settings.sttMode === 'browser' ? 'browser' : 'gemini');
+    engine.setSttMode(settings.sttMode ?? 'browser');
     voiceEngineRef.current = engine;
 
     return () => {
@@ -252,7 +257,7 @@ function OperatorHud() {
       pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
       silenceTimeoutMs: settings.silenceTimeoutMs,
     });
-    voiceEngineRef.current?.setSttMode(settings.sttMode === 'browser' ? 'browser' : 'gemini');
+    voiceEngineRef.current?.setSttMode(settings.sttMode ?? 'browser');
     persistClientSettings(settings);
   }, [settings]);
 
@@ -419,9 +424,22 @@ function OperatorHud() {
     }
   }, []);
 
+  const handleCancelActiveCycle = useCallback(() => {
+    activeRequestIdRef.current += 1;
+    currentAbortControllerRef.current?.abort();
+    currentAbortControllerRef.current = null;
+    setIsSending(false);
+    voiceEngineRef.current?.cancelActiveCycle();
+  }, []);
+
   const handleSendMessage = useCallback(
     async (text: string) => {
       if (!sessionToken || !text.trim()) return;
+
+      const requestId = ++activeRequestIdRef.current;
+      currentAbortControllerRef.current?.abort();
+      const controller = new AbortController();
+      currentAbortControllerRef.current = controller;
 
       const userMsg: ChatMessage = {
         id: `msg_u_${Date.now()}`,
@@ -443,7 +461,10 @@ function OperatorHud() {
           sessionToken,
           text,
           historyPayload,
+          controller.signal,
         )) as Awaited<ReturnType<typeof sendAgentMessage>> & { state?: StateSnapshot | null };
+
+        if (requestId !== activeRequestIdRef.current) return;
 
         const logs = response.tool_logs ?? response.toolLogs ?? [];
         const routerLog = logs.find((l) => l.tool === 'brain_router');
@@ -504,6 +525,12 @@ function OperatorHud() {
           await refreshState(sessionToken, createdIds);
         }
       } catch (err) {
+        if (
+          (err instanceof Error && err.name === 'AbortError') ||
+          requestId !== activeRequestIdRef.current
+        ) {
+          return;
+        }
         const errorText = `Request error: ${
           err instanceof Error ? err.message : 'Unable to reach /api/agent.'
         }`;
@@ -516,7 +543,12 @@ function OperatorHud() {
         };
         setMessages((prev) => [...prev, errorMsg]);
       } finally {
-        setIsSending(false);
+        if (requestId === activeRequestIdRef.current) {
+          setIsSending(false);
+        }
+        if (currentAbortControllerRef.current === controller) {
+          currentAbortControllerRef.current = null;
+        }
       }
     },
     [sessionToken, messages, refreshState, highlightNewRecords, executeHudCommands],
@@ -805,7 +837,11 @@ function OperatorHud() {
             isVoiceMuted={isVoiceMuted}
             viewMode={viewMode}
             wordRevealSpeedMs={settings.wordRevealSpeedMs}
-            onTriggerListen={() => voiceEngineRef.current?.triggerImmediateListen()}
+            onTriggerListen={() => {
+              handleCancelActiveCycle();
+              voiceEngineRef.current?.triggerImmediateListen();
+            }}
+            onCancelCycle={handleCancelActiveCycle}
             onToggleWakeMode={() => voiceEngineRef.current?.armWakeMode(!voiceState.isWakeArmed)}
             onToggleMute={() => {
               const next = !isVoiceMuted;

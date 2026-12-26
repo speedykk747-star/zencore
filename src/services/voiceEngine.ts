@@ -1,4 +1,5 @@
 import { recordTelemetryEvent } from './telemetryStore';
+import type { SttEngineMode } from '../types/zen';
 
 export const ZEN_DEFAULT_VOICE_SETTINGS = {
   rate: 1.04,
@@ -462,6 +463,7 @@ export interface VoiceCallbacks {
     isListening: boolean;
     isWakeArmed: boolean;
     isAwakeCapturing: boolean;
+    isTranscribing?: boolean;
     isSpeaking: boolean;
     clapLevel?: number;
     clapCount?: number;
@@ -566,7 +568,10 @@ export class ZenVoiceEngine {
   private sttProcessor: ScriptProcessorNode | null = null;
   private sttPcmBuffer: Float32Array[] = [];
   private moonshineLoading = false;
-  private sttMode: 'gemini' | 'browser' = 'gemini';
+  private sttMode: SttEngineMode = 'browser';
+  private activeRequestId = 0;
+  private sttAbortController: AbortController | null = null;
+  private isTranscribing = false;
   private mediaRecorder: MediaRecorder | null = null;
   private recordedChunks: BlobPart[] = [];
   private recorderStream: MediaStream | null = null;
@@ -991,15 +996,60 @@ export class ZenVoiceEngine {
     this.clapCount = 0;
   }
 
-  public setSttMode(mode: 'gemini' | 'browser') {
-    this.sttMode = mode === 'browser' ? 'browser' : 'gemini';
+  public setSttMode(mode: SttEngineMode) {
+    this.sttMode = mode;
+    if (mode === 'moonshine') {
+      this.activeEngine = 'moonshine';
+    } else if (mode === 'browser') {
+      this.activeEngine = 'native';
+      if (!this.recognition) this.initNativeRecognition();
+    }
   }
 
-  private async startMediaRecorderCapture() {
+  public cancelActiveCycle() {
+    this.activeRequestId += 1;
+    if (this.sttAbortController) {
+      this.sttAbortController.abort();
+      this.sttAbortController = null;
+    }
+    if (this.silenceTimer) {
+      window.clearTimeout(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+    this.stopVadMonitor();
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      try {
+        this.mediaRecorder.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    this.mediaRecorder = null;
+    this.recordedChunks = [];
+    if (this.recorderStream) {
+      this.recorderStream.getTracks().forEach((t) => t.stop());
+      this.recorderStream = null;
+    }
+    this.stopActiveSttEngine();
+    cancelZenSpeech();
+    this.isAwakeCapturing = false;
+    this.isTranscribing = false;
+    this.isSpeaking = false;
+    this.committedBuffer = '';
+    this.latestLiveText = '';
+    this.callbacks.onTranscriptUpdate('');
+    this.emitState();
+  }
+
+  private async startMediaRecorderCapture(requestId: number) {
     try {
       const stream =
         this.micStream ||
         (await navigator.mediaDevices.getUserMedia({ audio: true }));
+      if (requestId !== this.activeRequestId) {
+        if (!this.micStream) stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       if (!this.micStream) this.recorderStream = stream;
 
       const mimeType =
@@ -1034,7 +1084,19 @@ export class ZenVoiceEngine {
           this.recorderStream = null;
         }
 
-        if (blob.size < 400) return;
+        if (requestId !== this.activeRequestId || blob.size < 400) return;
+
+        this.isTranscribing = true;
+        this.callbacks.onTranscriptUpdate('Transcribing…');
+        this.emitState();
+
+        const abortController = new AbortController();
+        this.sttAbortController = abortController;
+        let timedOut = false;
+        const timeoutTimer = window.setTimeout(() => {
+          timedOut = true;
+          abortController.abort();
+        }, 9000);
 
         const startedAt = performance.now();
         try {
@@ -1042,8 +1104,13 @@ export class ZenVoiceEngine {
             method: 'POST',
             headers: { 'Content-Type': blob.type || 'audio/webm' },
             body: blob,
+            signal: abortController.signal,
           });
+          if (requestId !== this.activeRequestId) return;
+
           const data = await res.json().catch(() => ({}));
+          if (requestId !== this.activeRequestId) return;
+
           if (!res.ok) {
             throw new Error(typeof data?.error === 'string' ? data.error : `STT HTTP ${res.status}`);
           }
@@ -1060,6 +1127,10 @@ export class ZenVoiceEngine {
           });
 
           const text = String(data.text || '').trim();
+          this.isTranscribing = false;
+          this.callbacks.onTranscriptUpdate('');
+          this.emitState();
+
           if (!text) return;
 
           if (SLEEP_COMMAND_REGEX.test(text)) {
@@ -1071,6 +1142,31 @@ export class ZenVoiceEngine {
             this.callbacks.onFinalCommand(text);
           }
         } catch (err) {
+          this.isTranscribing = false;
+          if (requestId !== this.activeRequestId) return;
+
+          if (timedOut) {
+            const timeoutMsg = 'STT timed out — try Browser STT or retry';
+            this.callbacks.onTranscriptUpdate(timeoutMsg);
+            recordTelemetryEvent({
+              service: 'stt',
+              endpoint: '/api/zen/stt',
+              engine: 'gemini-transcribe-1',
+              httpStatus: 'TIMEOUT',
+              status: 'Error',
+              latencyMs: 9000,
+              error: timeoutMsg,
+            });
+            this.emitState();
+            return;
+          }
+
+          if (err instanceof Error && err.name === 'AbortError') {
+            this.callbacks.onTranscriptUpdate('');
+            this.emitState();
+            return;
+          }
+
           console.warn('Gemini STT failed, falling back to browser SpeechRecognition:', err);
           recordTelemetryEvent({
             service: 'stt',
@@ -1081,14 +1177,23 @@ export class ZenVoiceEngine {
             latencyMs: performance.now() - startedAt,
             error: err instanceof Error ? err.message : 'Gemini STT failed',
           });
+          this.callbacks.onTranscriptUpdate('');
+          this.emitState();
           this.startBrowserSpeechFallback();
+        } finally {
+          window.clearTimeout(timeoutTimer);
+          if (this.sttAbortController === abortController) {
+            this.sttAbortController = null;
+          }
         }
       };
 
       recorder.start(250);
-      this.callbacks.onTranscriptUpdate('Recording (gemini-transcribe-1)…');
+      this.callbacks.onTranscriptUpdate('Listening…');
       this.startVadMonitor(stream);
     } catch (err) {
+      if (requestId !== this.activeRequestId) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       console.warn('Gemini STT failed, falling back to browser SpeechRecognition:', err);
       recordTelemetryEvent({
         service: 'stt',
@@ -1160,17 +1265,31 @@ export class ZenVoiceEngine {
 
   private wakeForCommand() {
     if (this.isAwakeCapturing) return;
+    this.activeRequestId += 1;
+    if (this.sttAbortController) {
+      this.sttAbortController.abort();
+      this.sttAbortController = null;
+    }
+    const requestId = this.activeRequestId;
+
     this.isAwakeCapturing = true;
+    this.isTranscribing = false;
     this.clapCount = 0;
     this.committedBuffer = '';
     this.latestLiveText = '';
     this.playActivationChime();
 
     if (this.sttMode === 'gemini' && typeof MediaRecorder !== 'undefined') {
-      void this.startMediaRecorderCapture();
+      void this.startMediaRecorderCapture(requestId);
       this.emitState();
       this.resetSilenceTimer(Math.max(2400, this.silenceDelayMs));
+    } else if (this.sttMode === 'moonshine') {
+      this.activeEngine = 'moonshine';
+      this.startActiveSttEngine();
+      this.emitState();
+      this.resetSilenceTimer(2400);
     } else {
+      this.activeEngine = 'native';
       this.startActiveSttEngine();
       this.emitState();
       this.resetSilenceTimer(2400);
@@ -1221,12 +1340,13 @@ export class ZenVoiceEngine {
     }
 
     if (command.length > 1) {
+      const isMoonshine = this.sttMode === 'moonshine' || this.activeEngine === 'moonshine';
       recordTelemetryEvent({
         service: 'stt',
-        endpoint: 'browser://SpeechRecognition',
-        engine: 'Browser SpeechRecognition',
-        httpStatus: 'FALLBACK',
-        status: 'Fallback',
+        endpoint: isMoonshine ? 'worker://sttWorker' : 'browser://SpeechRecognition',
+        engine: isMoonshine ? 'Moonshine-base ONNX' : 'Browser SpeechRecognition',
+        httpStatus: 200,
+        status: 'OK 200',
         latencyMs: 0,
       });
       this.callbacks.onFinalCommand(command);
@@ -1249,7 +1369,7 @@ export class ZenVoiceEngine {
   }
 
   public triggerImmediateListen() {
-    this.stopSpeaking();
+    this.cancelActiveCycle();
     this.isWakeArmed = true;
     void this.startDoubleClapListener();
     this.wakeForCommand();
@@ -1368,6 +1488,7 @@ export class ZenVoiceEngine {
       isListening: this.isWakeArmed || this.isAwakeCapturing,
       isWakeArmed: this.isWakeArmed,
       isAwakeCapturing: this.isAwakeCapturing,
+      isTranscribing: this.isTranscribing,
       isSpeaking: this.isSpeaking,
       clapLevel: this.clapLevel,
       clapCount: this.clapCount,

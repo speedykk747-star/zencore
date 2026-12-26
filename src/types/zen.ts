@@ -2,6 +2,7 @@ export type TaskPriority = 'high' | 'medium' | 'low';
 export type TaskStatus = 'pending' | 'completed';
 export type MemoryCategory = 'preferences' | 'work' | 'personal' | 'system' | 'general';
 export type ViewMode = 'hud' | 'conversation';
+export type SttEngineMode = 'browser' | 'moonshine' | 'gemini';
 
 export interface FrontendSettings {
   voiceName: string;
@@ -11,7 +12,7 @@ export interface FrontendSettings {
   wordRevealSpeedMs: number;
   defaultViewMode: ViewMode;
   silenceTimeoutMs: number;
-  sttMode?: 'gemini' | 'browser';
+  sttMode?: SttEngineMode;
   macrodroidWebhookUrl?: string;
   reminderLeadSeconds?: number;
 }

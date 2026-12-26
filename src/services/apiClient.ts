@@ -94,6 +94,7 @@ export async function sendAgentMessage(
   token: string,
   message: string,
   history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  signal?: AbortSignal,
 ): Promise<AgentResponse> {
   const startedAt = performance.now();
   try {
@@ -104,6 +105,7 @@ export async function sendAgentMessage(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({ message, history }),
+      signal,
     });
     const data = await parseResponse<AgentResponse>(res);
     recordTelemetryEvent({
@@ -116,6 +118,9 @@ export async function sendAgentMessage(
     });
     return data;
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
     recordTelemetryEvent({
       service: 'brain',
       endpoint: '/api/agent',

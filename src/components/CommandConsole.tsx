@@ -1,5 +1,5 @@
 import { FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Mic, Radio, Send, Terminal, Volume2, VolumeX } from 'lucide-react';
+import { ChevronDown, ChevronRight, Mic, Radio, Send, Terminal, Volume2, VolumeX, X } from 'lucide-react';
 import type { ChatMessage, ToolLog, ViewMode } from '../types/zen';
 import { ToolExecutionCard } from './ToolExecutionCard';
 import { WordRevealText } from './WordRevealText';
@@ -9,6 +9,7 @@ interface VoiceStateProps {
   isListening: boolean;
   isWakeArmed: boolean;
   isAwakeCapturing: boolean;
+  isTranscribing?: boolean;
   isSpeaking: boolean;
   clapLevel?: number;
   clapCount?: number;
@@ -24,6 +25,7 @@ interface CommandConsoleProps {
   viewMode: ViewMode;
   wordRevealSpeedMs: number;
   onTriggerListen: () => void;
+  onCancelCycle?: () => void;
   onToggleWakeMode: () => void;
   onToggleMute: () => void;
 }
@@ -51,6 +53,7 @@ export function CommandConsole({
   viewMode,
   wordRevealSpeedMs,
   onTriggerListen,
+  onCancelCycle,
   onToggleWakeMode,
   onToggleMute,
 }: CommandConsoleProps) {
@@ -360,22 +363,70 @@ export function CommandConsole({
             </button>
 
             <span className="hidden sm:inline-block px-2 text-zinc-600">ALT+Z</span>
+
+            {(voiceState.isAwakeCapturing ||
+              voiceState.isTranscribing ||
+              isSending ||
+              voiceState.isSpeaking) && (
+              <button
+                type="button"
+                onClick={onCancelCycle}
+                title="Cancel active voice/request cycle"
+                className="inline-flex h-7 items-center gap-1 border border-red-500/60 bg-red-950/30 px-2.5 text-red-300 transition-colors hover:border-red-400 hover:text-white"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+                <span>
+                  {voiceState.isTranscribing
+                    ? 'TRANSCRIBING · CANCEL'
+                    : voiceState.isAwakeCapturing
+                      ? 'LISTENING · CANCEL'
+                      : isSending
+                        ? 'THINKING · CANCEL'
+                        : 'SPEAKING · STOP'}
+                </span>
+              </button>
+            )}
           </div>
 
           {/* Input Box with Live Typing Transcript Stream */}
           <form onSubmit={handleFormSubmit} className="flex items-end gap-2">
             <button
               type="button"
-              onClick={onTriggerListen}
-              title="Speak now (Alt + Z)"
-              aria-label="Speak now"
-              className={`flex h-11 w-11 shrink-0 items-center justify-center border transition-colors focus-visible:outline-1 focus-visible:outline-zinc-400 ${
-                voiceState.isAwakeCapturing
-                  ? 'border-zinc-200 bg-zinc-900 text-white animate-pulse'
-                  : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-100'
+              onClick={
+                voiceState.isAwakeCapturing || voiceState.isTranscribing
+                  ? onCancelCycle
+                  : onTriggerListen
+              }
+              title={
+                voiceState.isAwakeCapturing || voiceState.isTranscribing
+                  ? 'Cancel voice capture'
+                  : 'Speak now (Alt + Z)'
+              }
+              aria-label={
+                voiceState.isAwakeCapturing || voiceState.isTranscribing
+                  ? 'Cancel voice capture'
+                  : 'Speak now'
+              }
+              className={`flex h-11 shrink-0 items-center justify-center gap-1.5 border px-3 transition-colors focus-visible:outline-1 focus-visible:outline-zinc-400 ${
+                voiceState.isTranscribing
+                  ? 'border-red-400/70 bg-red-950/30 text-red-200 animate-pulse'
+                  : voiceState.isAwakeCapturing
+                    ? 'border-zinc-200 bg-zinc-900 text-white animate-pulse'
+                    : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-100'
               }`}
             >
               <Mic className="h-4 w-4" aria-hidden="true" />
+              {(voiceState.isAwakeCapturing || voiceState.isTranscribing || isSending || voiceState.isSpeaking) && (
+                <span className="hidden sm:inline font-mono text-[10px] uppercase tracking-wider">
+                  {voiceState.isTranscribing
+                    ? 'Transcribing…'
+                    : voiceState.isAwakeCapturing
+                      ? 'Listening…'
+                      : isSending
+                        ? 'Thinking…'
+                        : 'Speaking…'}
+                </span>
+              )}
             </button>
 
             <div className="relative flex-1">

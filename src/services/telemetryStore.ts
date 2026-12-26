@@ -48,8 +48,8 @@ function createDefaultServices(): Record<TelemetryServiceKey, ServiceMetric> {
     stt: {
       key: 'stt',
       label: 'STT',
-      engine: 'gemini-transcribe-1',
-      endpoint: '/api/zen/stt',
+      engine: 'Browser SpeechRecognition',
+      endpoint: 'browser://SpeechRecognition',
       status: 'Idle',
       lastLatencyMs: null,
       requests: 0,
@@ -175,6 +175,29 @@ export function recordTelemetryEvent(entry: {
     logs: [logItem, ...snapshot.logs].slice(0, 15),
   };
 
+  persistAndNotify();
+}
+
+export function setActiveSttEngine(mode: 'browser' | 'moonshine' | 'gemini') {
+  const prev = snapshot.services.stt;
+  const mapping =
+    mode === 'gemini'
+      ? { engine: 'gemini-transcribe-1', endpoint: '/api/zen/stt' }
+      : mode === 'moonshine'
+        ? { engine: 'Moonshine-base ONNX', endpoint: 'worker://sttWorker' }
+        : { engine: 'Browser SpeechRecognition', endpoint: 'browser://SpeechRecognition' };
+
+  snapshot = {
+    ...snapshot,
+    services: {
+      ...snapshot.services,
+      stt: {
+        ...prev,
+        engine: mapping.engine,
+        endpoint: mapping.endpoint,
+      },
+    },
+  };
   persistAndNotify();
 }
 

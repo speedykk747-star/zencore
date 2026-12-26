@@ -4,6 +4,7 @@ import {
   clearTelemetry,
   getTelemetrySnapshot,
   recordTelemetryEvent,
+  setActiveSttEngine,
   subscribeTelemetry,
   type TelemetrySnapshot,
 } from '../services/telemetryStore';
@@ -12,6 +13,7 @@ import type {
   FrontendSettings,
   MemoryCategory,
   StateSnapshot,
+  SttEngineMode,
   TaskStatus,
   ViewMode,
 } from '../types/zen';
@@ -590,36 +592,38 @@ export function DataDrawer({
 
                 <div className="space-y-2 font-mono text-[11px]">
                   {/* STT Service */}
-                  <div className="border border-zinc-800 bg-zinc-950 p-2.5 space-y-1.5">
+                  <div className="border border-zinc-800 bg-zinc-950 p-2.5 space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-[10px] uppercase tracking-wider text-zinc-500">
                         SPEECH-TO-TEXT (STT)
                       </span>
                       <span className="text-[10px] text-zinc-300">
-                        {settings.sttMode === 'browser' ? 'FALLBACK MODE' : 'PRIMARY'}
+                        {(settings.sttMode ?? 'browser').toUpperCase()}
                       </span>
                     </div>
-                    <div className="text-xs text-zinc-100">
-                      Gemini Transcribe 1 (gemini-transcribe-1 · smart mode)
-                    </div>
+                    <select
+                      aria-label="STT Engine"
+                      value={settings.sttMode ?? 'browser'}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as SttEngineMode;
+                        onUpdateSettings({ sttMode: nextMode });
+                        setActiveSttEngine(nextMode);
+                      }}
+                      className="h-8 w-full border border-zinc-800 bg-black px-2 font-mono text-xs text-zinc-100 focus:border-zinc-400 focus:outline-none"
+                    >
+                      <option value="browser">
+                        Browser SpeechRecognition (Instant · Default)
+                      </option>
+                      <option value="moonshine">
+                        Moonshine-base ONNX (Local Web Worker)
+                      </option>
+                      <option value="gemini">
+                        Gemini Transcribe 1 (/api/zen/stt · Smart Mode)
+                      </option>
+                    </select>
                     {showFallbacks && (
-                      <div className="flex items-center justify-between border-t border-zinc-900 pt-2 text-[10px] text-zinc-400">
-                        <span>Fallback: Browser SpeechRecognition</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateSettings({
-                              sttMode: settings.sttMode === 'browser' ? 'gemini' : 'browser',
-                            })
-                          }
-                          className={`border px-2 py-0.5 uppercase ${
-                            settings.sttMode === 'browser'
-                              ? 'border-red-500/70 bg-red-950/40 text-red-200'
-                              : 'border-zinc-700 bg-black text-zinc-400 hover:text-white'
-                          }`}
-                        >
-                          {settings.sttMode === 'browser' ? 'USING FALLBACK' : 'USE PRIMARY'}
-                        </button>
+                      <div className="border-t border-zinc-900 pt-1.5 text-[10px] text-zinc-500">
+                        Active: {telemetry.services.stt.engine} ({telemetry.services.stt.endpoint})
                       </div>
                     )}
                   </div>
