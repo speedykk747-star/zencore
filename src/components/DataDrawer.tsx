@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { BellRing, Check, Copy, Lock, RefreshCw, RotateCcw, Save, Search, Trash2, X } from 'lucide-react';
+import { Activity, BellRing, Check, Copy, Lock, RefreshCw, RotateCcw, Save, Search, Trash2, Volume2, Mic, X } from 'lucide-react';
+import {
+  clearTelemetry,
+  getTelemetrySnapshot,
+  recordTelemetryEvent,
+  subscribeTelemetry,
+  type TelemetrySnapshot,
+} from '../services/telemetryStore';
+import { speakWithZenVoice } from '../services/voiceEngine';
 import type {
   FrontendSettings,
   MemoryCategory,
@@ -88,8 +96,10 @@ export function DataDrawer({
     appUrl || (typeof window !== 'undefined' ? window.location.origin : '');
   const cronPingerUrl = `${resolvedOrigin}/api/cron/check-reminders?secret=YOUR_APP_SECRET`;
 
-  // Available speechSynthesis voices
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() => getTelemetrySnapshot());
+  const [sttTesting, setSttTesting] = useState(false);
+  const [ttsTesting, setTtsTesting] = useState(false);
+  const [showFallbacks, setShowFallbacks] = useState(false);
 
   useEffect(() => {
     if (typeof state?.systemPrompt === 'string') {
@@ -98,15 +108,7 @@ export function DataDrawer({
   }, [state?.systemPrompt]);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const loadVoices = () => {
-      setVoices(window.speechSynthesis.getVoices());
-    };
-    loadVoices();
-    window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
-    return () => {
-      window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
-    };
+    return subscribeTelemetry((snap) => setTelemetry(snap));
   }, []);
 
   useEffect(() => {
@@ -573,67 +575,310 @@ export function DataDrawer({
                 </div>
               </section>
 
-              {/* Frontend Controls (localStorage) */}
-              <section aria-label="Frontend Controls" className="space-y-4">
+              {/* A. Active Services & Engine Controls */}
+              <section aria-label="Active Services and Engine Controls" className="space-y-3">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
+                  <span>ACTIVE SERVICES &amp; ENGINE CONTROLS</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowFallbacks((prev) => !prev)}
+                    className="text-zinc-500 hover:text-zinc-200"
+                  >
+                    {showFallbacks ? 'HIDE FALLBACKS' : 'SHOW FALLBACKS'}
+                  </button>
+                </div>
+
+                <div className="space-y-2 font-mono text-[11px]">
+                  {/* STT Service */}
+                  <div className="border border-zinc-800 bg-zinc-950 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                        SPEECH-TO-TEXT (STT)
+                      </span>
+                      <span className="text-[10px] text-zinc-300">
+                        {settings.sttMode === 'browser' ? 'FALLBACK MODE' : 'PRIMARY'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-zinc-100">
+                      Gemini Transcribe 1 (gemini-transcribe-1 · smart mode)
+                    </div>
+                    {showFallbacks && (
+                      <div className="flex items-center justify-between border-t border-zinc-900 pt-2 text-[10px] text-zinc-400">
+                        <span>Fallback: Browser SpeechRecognition</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateSettings({
+                              sttMode: settings.sttMode === 'browser' ? 'gemini' : 'browser',
+                            })
+                          }
+                          className={`border px-2 py-0.5 uppercase ${
+                            settings.sttMode === 'browser'
+                              ? 'border-red-500/70 bg-red-950/40 text-red-200'
+                              : 'border-zinc-700 bg-black text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {settings.sttMode === 'browser' ? 'USING FALLBACK' : 'USE PRIMARY'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* TTS Service */}
+                  <div className="border border-zinc-800 bg-zinc-950 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                        TEXT-TO-SPEECH (TTS)
+                      </span>
+                      <span className="text-[10px] text-zinc-300">PRIMARY</span>
+                    </div>
+                    <div className="text-xs text-zinc-100">
+                      Edge Neural (msedge-tts) ·{' '}
+                      <span className="text-zinc-300">
+                        {settings.voiceName && /^[a-z]{2}-[A-Z]{2}-/.test(settings.voiceName)
+                          ? settings.voiceName
+                          : 'en-GB-RyanNeural'}
+                      </span>
+                    </div>
+                    {showFallbacks && (
+                      <div className="border-t border-zinc-900 pt-1.5 text-[10px] text-zinc-500">
+                        Fallback (on route error only): Browser window.speechSynthesis
+                      </div>
+                    )}
+                  </div>
+
+                  {/* AI Brain / Memory */}
+                  <div className="border border-zinc-800 bg-zinc-950 p-2.5 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                        AI BRAIN / MEMORY
+                      </span>
+                      <span className="text-[10px] text-zinc-300">ACTIVE</span>
+                    </div>
+                    <div className="text-xs text-zinc-200">
+                      Route: /api/agent · DB: Supabase · zen_memory / zen_tasks
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* B. Live Diagnostics & Statistics Board */}
+              {(() => {
+                const serviceList = Object.values(telemetry.services);
+                const hasError = serviceList.some((s) => s.status === 'Error');
+                const hasFallback = serviceList.some((s) => s.status === 'Fallback');
+                const summaryLabel = hasError
+                  ? 'Error'
+                  : hasFallback
+                    ? 'Fallback Active'
+                    : 'All Primary OK';
+
+                return (
+                  <section aria-label="Live Diagnostics and Statistics Board" className="space-y-3">
+                    <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase">
+                      <span className="flex items-center gap-1.5 text-zinc-400">
+                        <Activity className="h-3 w-3 text-red-500" />
+                        LIVE DIAGNOSTICS &amp; STATS
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 border text-[9px] ${
+                          hasError || hasFallback
+                            ? 'border-red-500/60 bg-red-950/30 text-red-300'
+                            : 'border-zinc-700 bg-zinc-950 text-zinc-200'
+                        }`}
+                      >
+                        {summaryLabel}
+                      </span>
+                    </div>
+
+                    {/* Quick Controls */}
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] uppercase">
+                      <button
+                        type="button"
+                        disabled={sttTesting}
+                        onClick={async () => {
+                          setSttTesting(true);
+                          const startedAt = performance.now();
+                          try {
+                            // Minimal 0.25s 8kHz mono PCM WAV header + silence for route verification
+                            const wavBytes = new Uint8Array(44 + 2000);
+                            const view = new DataView(wavBytes.buffer);
+                            const writeStr = (off: number, str: string) => {
+                              for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+                            };
+                            writeStr(0, 'RIFF');
+                            view.setUint32(4, 36 + 2000, true);
+                            writeStr(8, 'WAVE');
+                            writeStr(12, 'fmt ');
+                            view.setUint32(16, 16, true);
+                            view.setUint16(20, 1, true);
+                            view.setUint16(22, 1, true);
+                            view.setUint32(24, 8000, true);
+                            view.setUint32(28, 16000, true);
+                            view.setUint16(32, 2, true);
+                            view.setUint16(34, 16, true);
+                            writeStr(36, 'data');
+                            view.setUint32(40, 2000, true);
+
+                            const res = await fetch('/api/zen/stt', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'audio/wav' },
+                              body: wavBytes,
+                            });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) {
+                              throw new Error(typeof data?.error === 'string' ? data.error : `HTTP ${res.status}`);
+                            }
+                            recordTelemetryEvent({
+                              service: 'stt',
+                              endpoint: '/api/zen/stt',
+                              engine: data.engine || 'gemini-transcribe-1',
+                              httpStatus: res.status,
+                              status: 'OK 200',
+                              latencyMs: data.latencyMs || performance.now() - startedAt,
+                            });
+                          } catch (err) {
+                            recordTelemetryEvent({
+                              service: 'stt',
+                              endpoint: '/api/zen/stt',
+                              engine: 'gemini-transcribe-1',
+                              httpStatus: 'ERR',
+                              status: 'Error',
+                              latencyMs: performance.now() - startedAt,
+                              error: err instanceof Error ? err.message : 'STT test failed',
+                            });
+                          } finally {
+                            setSttTesting(false);
+                          }
+                        }}
+                        className="inline-flex h-7 items-center gap-1.5 border border-zinc-700 bg-zinc-950 px-2.5 text-zinc-200 hover:border-red-500/70 hover:text-white disabled:opacity-40"
+                      >
+                        <Mic className="h-3 w-3 text-red-400" />
+                        <span>{sttTesting ? 'TESTING STT…' : 'TEST STT ROUTE'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={ttsTesting}
+                        onClick={() => {
+                          setTtsTesting(true);
+                          speakWithZenVoice('Edge neural voice route verified.', {
+                            onEnd: () => setTtsTesting(false),
+                          });
+                        }}
+                        className="inline-flex h-7 items-center gap-1.5 border border-zinc-700 bg-zinc-950 px-2.5 text-zinc-200 hover:border-red-500/70 hover:text-white disabled:opacity-40"
+                      >
+                        <Volume2 className="h-3 w-3 text-red-400" />
+                        <span>{ttsTesting ? 'SPEAKING…' : 'TEST TTS ROUTE'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => clearTelemetry()}
+                        className="inline-flex h-7 items-center gap-1 border border-zinc-800 bg-black px-2.5 text-zinc-400 hover:border-zinc-500 hover:text-white"
+                      >
+                        <span>CLEAR STATS</span>
+                      </button>
+                    </div>
+
+                    {/* Live Service Table */}
+                    <div className="overflow-x-auto border border-zinc-800 bg-zinc-950">
+                      <table className="w-full text-left font-mono text-[10px] tabular-nums">
+                        <thead className="border-b border-zinc-800 text-zinc-500 uppercase">
+                          <tr>
+                            <th className="px-2 py-1.5">Service</th>
+                            <th className="px-2 py-1.5">Engine</th>
+                            <th className="px-2 py-1.5">Endpoint</th>
+                            <th className="px-2 py-1.5">Status</th>
+                            <th className="px-2 py-1.5 text-right">Lat</th>
+                            <th className="px-2 py-1.5 text-right">Req/Fb</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-900 text-zinc-300">
+                          {serviceList.map((svc) => (
+                            <tr key={svc.key}>
+                              <td className="px-2 py-1.5 font-medium text-zinc-100 whitespace-nowrap">
+                                {svc.label}
+                              </td>
+                              <td className="px-2 py-1.5 max-w-[110px] truncate text-zinc-400" title={svc.engine}>
+                                {svc.engine}
+                              </td>
+                              <td className="px-2 py-1.5 text-zinc-500 whitespace-nowrap">
+                                {svc.endpoint}
+                              </td>
+                              <td className="px-2 py-1.5 whitespace-nowrap">
+                                <span
+                                  className={
+                                    svc.status === 'Error' || svc.status === 'Fallback'
+                                      ? 'text-red-400'
+                                      : svc.status === 'OK 200'
+                                        ? 'text-zinc-100'
+                                        : 'text-zinc-500'
+                                  }
+                                >
+                                  {svc.status}
+                                </span>
+                              </td>
+                              <td className="px-2 py-1.5 text-right whitespace-nowrap text-zinc-400">
+                                {svc.lastLatencyMs !== null ? `${svc.lastLatencyMs}ms` : '—'}
+                              </td>
+                              <td className="px-2 py-1.5 text-right whitespace-nowrap text-zinc-400">
+                                {svc.requests}/{svc.fallbacks}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Recent Request Log (last 10-15 events) */}
+                    <div className="space-y-1">
+                      <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                        RECENT REQUEST LOG ({telemetry.logs.length}/15)
+                      </div>
+                      {telemetry.logs.length === 0 ? (
+                        <div className="border border-dashed border-zinc-800 px-3 py-3 font-mono text-[10px] text-zinc-600">
+                          No requests logged yet.
+                        </div>
+                      ) : (
+                        <ul className="max-h-40 space-y-1 overflow-y-auto border border-zinc-900 bg-black p-2 font-mono text-[10px]">
+                          {telemetry.logs.map((log) => (
+                            <li
+                              key={log.id}
+                              className="border-b border-zinc-900/80 pb-1 last:border-b-0 last:pb-0"
+                            >
+                              <div className="flex items-center justify-between gap-2 tabular-nums">
+                                <span className="truncate text-zinc-300">
+                                  {formatShortDate(log.timestamp)} · {log.endpoint} · {log.engine}
+                                </span>
+                                <span
+                                  className={`shrink-0 ${
+                                    log.status === 'Error' || log.status === 'Fallback'
+                                      ? 'text-red-400'
+                                      : 'text-zinc-400'
+                                  }`}
+                                >
+                                  {log.httpStatus} ({log.latencyMs}ms)
+                                </span>
+                              </div>
+                              {log.error && (
+                                <div className="mt-0.5 truncate text-[9px] text-red-400/90">
+                                  {log.error}
+                                </div>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </section>
+                );
+              })()}
+
+              {/* HUD & Timing Controls (localStorage + Cookies + Supabase) */}
+              <section aria-label="HUD Controls" className="space-y-4">
                 <div className="border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
-                  VOICE &amp; HUD PREFERENCES (LOCAL)
-                </div>
-
-                {/* Voice Picker */}
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="zen-voice-select"
-                    className="block font-mono text-[10px] uppercase tracking-wider text-zinc-400"
-                  >
-                    SYNTHESIS VOICE
-                  </label>
-                  <select
-                    id="zen-voice-select"
-                    value={settings.voiceName}
-                    onChange={(e) => onUpdateSettings({ voiceName: e.target.value })}
-                    className="h-9 w-full border border-zinc-800 bg-zinc-950 px-2.5 font-mono text-xs text-zinc-200 focus:border-zinc-400 focus:outline-none"
-                  >
-                    <option value="">Auto (Default Male/Natural)</option>
-                    {voices.map((v) => (
-                      <option key={`${v.name}-${v.lang}`} value={v.name}>
-                        {v.name} ({v.lang})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Speech Rate */}
-                <div className="space-y-1">
-                  <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
-                    <span>SPEECH RATE</span>
-                    <span className="tabular-nums text-zinc-200">{settings.speechRate.toFixed(2)}x</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.6"
-                    max="1.6"
-                    step="0.05"
-                    value={settings.speechRate}
-                    onChange={(e) => onUpdateSettings({ speechRate: parseFloat(e.target.value) })}
-                    className="w-full accent-zinc-200"
-                  />
-                </div>
-
-                {/* Speech Pitch */}
-                <div className="space-y-1">
-                  <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-400">
-                    <span>SPEECH PITCH</span>
-                    <span className="tabular-nums text-zinc-200">{settings.speechPitch.toFixed(2)}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.6"
-                    max="1.4"
-                    step="0.05"
-                    value={settings.speechPitch}
-                    onChange={(e) => onUpdateSettings({ speechPitch: parseFloat(e.target.value) })}
-                    className="w-full accent-zinc-200"
-                  />
+                  HUD &amp; TIMING PREFERENCES
                 </div>
 
                 {/* Speech Silence Delay */}

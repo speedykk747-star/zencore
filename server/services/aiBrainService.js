@@ -1055,6 +1055,67 @@ export async function processGuestCallTurn({ room, guestMessage }) {
   };
 }
 
+export async function transcribeAudioWithGemini({ audioBase64, mimeType = 'audio/webm' }) {
+  const cleanB64 = String(audioBase64 || '').trim();
+  if (!cleanB64) {
+    throw new Error('Audio payload is empty.');
+  }
+
+  const pools = getKeyPools();
+  const geminiKeys = fisherYatesShuffle(pools.gemini);
+  if (geminiKeys.length === 0) {
+    throw new Error('No Gemini API keys configured (AI_API_KEY / GEMINI_KEYS).');
+  }
+
+  const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const startedAt = Date.now();
+  const errors = [];
+
+  for (const apiKey of geminiKeys) {
+    if (!isKeyCooledDown(apiKey)) continue;
+    try {
+      const ai = new GoogleGenAI({ apiKey });
+      const response = await ai.models.generateContent({
+        model: 'gemini-transcribe-1',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: cleanMime,
+                  data: cleanB64,
+                },
+              },
+              {
+                text: 'Transcribe this audio in smart mode: apply automatic capitalization and punctuation, remove filler words (um, uh, like), and return ONLY the clean spoken transcript text.',
+              },
+            ],
+          },
+        ],
+        config: {
+          temperature: 0.1,
+        },
+      });
+
+      const text = String(response.text || '').trim();
+      return {
+        text,
+        engine: 'gemini-transcribe-1',
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/\b(429|401|403|503|quota|rate|limit)\b/i.test(msg)) {
+        markKeyCooldown(apiKey, 60_000);
+      }
+      errors.push(msg);
+    }
+  }
+
+  throw new Error(errors[0] || 'gemini-transcribe-1 failed across all configured keys.');
+}
+
 export async function processMessage(arg1, history = [], state = {}) {
   const payload =
     arg1 && typeof arg1 === 'object' && 'message' in arg1

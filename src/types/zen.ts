@@ -11,6 +11,7 @@ export interface FrontendSettings {
   wordRevealSpeedMs: number;
   defaultViewMode: ViewMode;
   silenceTimeoutMs: number;
+  sttMode?: 'gemini' | 'browser';
   macrodroidWebhookUrl?: string;
   reminderLeadSeconds?: number;
 }

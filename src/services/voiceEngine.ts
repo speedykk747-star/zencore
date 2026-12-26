@@ -1,3 +1,5 @@
+import { recordTelemetryEvent } from './telemetryStore';
+
 export const ZEN_DEFAULT_VOICE_SETTINGS = {
   rate: 1.04,
   pitch: 0.95,
@@ -255,7 +257,8 @@ async function fetchEdgeTtsBlob(
   voice: string,
   signal: AbortSignal,
 ): Promise<Blob> {
-  const res = await fetch('/api/tts', {
+  const startedAt = performance.now();
+  const res = await fetch('/api/zen/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, voice: voice || 'en-GB-RyanNeural' }),
@@ -268,6 +271,14 @@ async function fetchEdgeTtsBlob(
   if (blob.size === 0) {
     throw new Error('TTS route returned empty audio blob');
   }
+  recordTelemetryEvent({
+    service: 'tts',
+    endpoint: '/api/zen/tts',
+    engine: `msedge-tts (${voice || 'en-GB-RyanNeural'})`,
+    httpStatus: res.status,
+    status: 'OK 200',
+    latencyMs: performance.now() - startedAt,
+  });
   return blob;
 }
 
@@ -404,6 +415,15 @@ export function speakWithZenVoice(
       } catch (err) {
         if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
         console.warn('TTS route failed, falling back:', err);
+        recordTelemetryEvent({
+          service: 'tts',
+          endpoint: '/api/zen/tts',
+          engine: 'Browser Fallback (speechSynthesis)',
+          httpStatus: 'FALLBACK',
+          status: 'Fallback',
+          latencyMs: 0,
+          error: err instanceof Error ? err.message : 'TTS route failed',
+        });
 
         if (!fallbackProfile) {
           fallbackProfile = await resolveConsistentMaleVoice(opts.voiceName || '');
@@ -546,6 +566,12 @@ export class ZenVoiceEngine {
   private sttProcessor: ScriptProcessorNode | null = null;
   private sttPcmBuffer: Float32Array[] = [];
   private moonshineLoading = false;
+  private sttMode: 'gemini' | 'browser' = 'gemini';
+  private mediaRecorder: MediaRecorder | null = null;
+  private recordedChunks: BlobPart[] = [];
+  private recorderStream: MediaStream | null = null;
+  private vadRafId: number | null = null;
+  private vadAudioCtx: AudioContext | null = null;
 
   private isWakeArmed = false;
   private isAwakeCapturing = false;
@@ -965,6 +991,173 @@ export class ZenVoiceEngine {
     this.clapCount = 0;
   }
 
+  public setSttMode(mode: 'gemini' | 'browser') {
+    this.sttMode = mode === 'browser' ? 'browser' : 'gemini';
+  }
+
+  private async startMediaRecorderCapture() {
+    try {
+      const stream =
+        this.micStream ||
+        (await navigator.mediaDevices.getUserMedia({ audio: true }));
+      if (!this.micStream) this.recorderStream = stream;
+
+      const mimeType =
+        typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : '';
+
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      this.mediaRecorder = recorder;
+      this.recordedChunks = [];
+      this.isEngineCurrentlyRunning = true;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          this.recordedChunks.push(e.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        this.isEngineCurrentlyRunning = false;
+        this.stopVadMonitor();
+
+        const blob = new Blob(this.recordedChunks, {
+          type: recorder.mimeType || 'audio/webm',
+        });
+        this.recordedChunks = [];
+
+        if (this.recorderStream) {
+          this.recorderStream.getTracks().forEach((t) => t.stop());
+          this.recorderStream = null;
+        }
+
+        if (blob.size < 400) return;
+
+        const startedAt = performance.now();
+        try {
+          const res = await fetch('/api/zen/stt', {
+            method: 'POST',
+            headers: { 'Content-Type': blob.type || 'audio/webm' },
+            body: blob,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(typeof data?.error === 'string' ? data.error : `STT HTTP ${res.status}`);
+          }
+
+          const latencyMs =
+            typeof data.latencyMs === 'number' ? data.latencyMs : performance.now() - startedAt;
+          recordTelemetryEvent({
+            service: 'stt',
+            endpoint: '/api/zen/stt',
+            engine: data.engine || 'gemini-transcribe-1',
+            httpStatus: res.status,
+            status: 'OK 200',
+            latencyMs,
+          });
+
+          const text = String(data.text || '').trim();
+          if (!text) return;
+
+          if (SLEEP_COMMAND_REGEX.test(text)) {
+            void this.armWakeMode(false);
+            this.speak('Wake mode off, K.', false, false);
+            return;
+          }
+          if (text.length > 1) {
+            this.callbacks.onFinalCommand(text);
+          }
+        } catch (err) {
+          console.warn('Gemini STT failed, falling back to browser SpeechRecognition:', err);
+          recordTelemetryEvent({
+            service: 'stt',
+            endpoint: '/api/zen/stt',
+            engine: 'Browser SpeechRecognition',
+            httpStatus: 'FALLBACK',
+            status: 'Fallback',
+            latencyMs: performance.now() - startedAt,
+            error: err instanceof Error ? err.message : 'Gemini STT failed',
+          });
+          this.startBrowserSpeechFallback();
+        }
+      };
+
+      recorder.start(250);
+      this.callbacks.onTranscriptUpdate('Recording (gemini-transcribe-1)…');
+      this.startVadMonitor(stream);
+    } catch (err) {
+      console.warn('Gemini STT failed, falling back to browser SpeechRecognition:', err);
+      recordTelemetryEvent({
+        service: 'stt',
+        endpoint: '/api/zen/stt',
+        engine: 'Browser SpeechRecognition',
+        httpStatus: 'FALLBACK',
+        status: 'Fallback',
+        latencyMs: 0,
+        error: err instanceof Error ? err.message : 'MediaRecorder unavailable',
+      });
+      this.startBrowserSpeechFallback();
+    }
+  }
+
+  private startVadMonitor(stream: MediaStream) {
+    this.stopVadMonitor();
+    try {
+      const ctx = new AudioContext();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      this.vadAudioCtx = ctx;
+
+      const data = new Uint8Array(analyser.fftSize);
+      const check = () => {
+        if (!this.isAwakeCapturing || this.isSpeaking) return;
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        if (rms > 0.025) {
+          this.resetSilenceTimer(this.silenceDelayMs);
+        }
+        this.vadRafId = requestAnimationFrame(check);
+      };
+      this.vadRafId = requestAnimationFrame(check);
+    } catch {
+      // Rely on initial silence timer
+    }
+  }
+
+  private stopVadMonitor() {
+    if (this.vadRafId !== null) {
+      cancelAnimationFrame(this.vadRafId);
+      this.vadRafId = null;
+    }
+    if (this.vadAudioCtx) {
+      void this.vadAudioCtx.close().catch(() => {});
+      this.vadAudioCtx = null;
+    }
+  }
+
+  private startBrowserSpeechFallback() {
+    if (this.activeEngine === 'native' && this.recognition) {
+      try {
+        this.recognition.start();
+        this.isEngineCurrentlyRunning = true;
+      } catch {
+        // Ignore InvalidStateError
+      }
+    } else if (this.activeEngine === 'moonshine') {
+      void this.ensureMoonshineStarted();
+    }
+  }
+
   private wakeForCommand() {
     if (this.isAwakeCapturing) return;
     this.isAwakeCapturing = true;
@@ -972,9 +1165,16 @@ export class ZenVoiceEngine {
     this.committedBuffer = '';
     this.latestLiveText = '';
     this.playActivationChime();
-    this.startActiveSttEngine();
-    this.emitState();
-    this.resetSilenceTimer(2400); // Initial grace window before user starts speaking
+
+    if (this.sttMode === 'gemini' && typeof MediaRecorder !== 'undefined') {
+      void this.startMediaRecorderCapture();
+      this.emitState();
+      this.resetSilenceTimer(Math.max(2400, this.silenceDelayMs));
+    } else {
+      this.startActiveSttEngine();
+      this.emitState();
+      this.resetSilenceTimer(2400);
+    }
   }
 
   private resetSilenceTimer(delayMs = this.silenceDelayMs) {
@@ -988,6 +1188,19 @@ export class ZenVoiceEngine {
     if (this.silenceTimer) {
       window.clearTimeout(this.silenceTimer);
       this.silenceTimer = null;
+    }
+
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      this.isAwakeCapturing = false;
+      this.callbacks.onTranscriptUpdate('');
+      this.stopVadMonitor();
+      try {
+        this.mediaRecorder.stop();
+      } catch {
+        // Ignore
+      }
+      this.emitState();
+      return;
     }
 
     const command = (this.committedBuffer || this.latestLiveText).trim();
@@ -1008,6 +1221,14 @@ export class ZenVoiceEngine {
     }
 
     if (command.length > 1) {
+      recordTelemetryEvent({
+        service: 'stt',
+        endpoint: 'browser://SpeechRecognition',
+        engine: 'Browser SpeechRecognition',
+        httpStatus: 'FALLBACK',
+        status: 'Fallback',
+        latencyMs: 0,
+      });
       this.callbacks.onFinalCommand(command);
     }
   }

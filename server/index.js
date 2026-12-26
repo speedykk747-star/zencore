@@ -366,6 +366,49 @@ export function createApiApp() {
 
   app.post('/api/tts', handleTtsStream);
   app.get('/api/tts', handleTtsStream);
+  app.post('/api/zen/tts', handleTtsStream);
+  app.get('/api/zen/tts', handleTtsStream);
+
+  // Google Speech-to-Text (`gemini-transcribe-1` · smart mode)
+  app.post(
+    '/api/zen/stt',
+    express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '10mb' }),
+    async (req, res) => {
+      const startedAt = Date.now();
+      try {
+        let audioBase64 = '';
+        let mimeType = 'audio/webm';
+
+        if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+          audioBase64 = req.body.toString('base64');
+          mimeType = String(req.headers['content-type'] || 'audio/webm').split(';')[0].trim();
+        } else if (req.body && typeof req.body === 'object' && typeof req.body.audioBase64 === 'string') {
+          audioBase64 = req.body.audioBase64.trim();
+          mimeType = String(req.body.mimeType || 'audio/webm').split(';')[0].trim();
+        }
+
+        if (!audioBase64) {
+          return res.status(400).json({ error: 'Audio clip is required.' });
+        }
+
+        const result = await aiBrainService.transcribeAudioWithGemini({
+          audioBase64,
+          mimeType,
+        });
+
+        return res.json({
+          text: result.text,
+          engine: result.engine,
+          latencyMs: result.latencyMs || Date.now() - startedAt,
+        });
+      } catch (err) {
+        return res.status(502).json({
+          error: err instanceof Error ? err.message : 'gemini-transcribe-1 failed.',
+          latencyMs: Date.now() - startedAt,
+        });
+      }
+    },
+  );
 
   // Public Guest Call Room API (no operator auth — scoped strictly to roomId)
   async function handleGetCallRoom(req, res) {

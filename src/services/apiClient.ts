@@ -1,3 +1,4 @@
+import { recordTelemetryEvent } from './telemetryStore';
 import type {
   AgentResponse,
   AuthResponse,
@@ -58,12 +59,35 @@ export async function logoutSession(token: string): Promise<void> {
 }
 
 export async function fetchState(token: string): Promise<StateSnapshot> {
-  const res = await fetch('/api/state', {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
-  return parseResponse<StateSnapshot>(res);
+  const startedAt = performance.now();
+  try {
+    const res = await fetch('/api/state', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data = await parseResponse<StateSnapshot>(res);
+    recordTelemetryEvent({
+      service: 'state',
+      endpoint: '/api/state',
+      engine: `Supabase (${data.meta?.storage || 'cloud'})`,
+      httpStatus: res.status,
+      status: 'OK 200',
+      latencyMs: performance.now() - startedAt,
+    });
+    return data;
+  } catch (err) {
+    recordTelemetryEvent({
+      service: 'state',
+      endpoint: '/api/state',
+      engine: 'Supabase',
+      httpStatus: (err as Error & { status?: number })?.status ?? 'ERR',
+      status: 'Error',
+      latencyMs: performance.now() - startedAt,
+      error: err instanceof Error ? err.message : 'State sync failed',
+    });
+    throw err;
+  }
 }
 
 export async function sendAgentMessage(
@@ -71,15 +95,38 @@ export async function sendAgentMessage(
   message: string,
   history: Array<{ role: 'user' | 'assistant'; content: string }>,
 ): Promise<AgentResponse> {
-  const res = await fetch('/api/agent', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ message, history }),
-  });
-  return parseResponse<AgentResponse>(res);
+  const startedAt = performance.now();
+  try {
+    const res = await fetch('/api/agent', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ message, history }),
+    });
+    const data = await parseResponse<AgentResponse>(res);
+    recordTelemetryEvent({
+      service: 'brain',
+      endpoint: '/api/agent',
+      engine: data.brain || 'Gemini / Groq',
+      httpStatus: res.status,
+      status: 'OK 200',
+      latencyMs: performance.now() - startedAt,
+    });
+    return data;
+  } catch (err) {
+    recordTelemetryEvent({
+      service: 'brain',
+      endpoint: '/api/agent',
+      engine: 'Gemini / Groq',
+      httpStatus: (err as Error & { status?: number })?.status ?? 'ERR',
+      status: 'Error',
+      latencyMs: performance.now() - startedAt,
+      error: err instanceof Error ? err.message : 'Agent request failed',
+    });
+    throw err;
+  }
 }
 
 export async function triggerHudBriefing(token: string): Promise<CronBriefingResponse> {
@@ -192,12 +239,35 @@ export async function saveSettingsApi(
 export async function fetchLatestCallRoom(
   token: string,
 ): Promise<{ call: CallRoomSnapshot | null }> {
-  const res = await fetch('/api/calls/latest', {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
-  return parseResponse<{ call: CallRoomSnapshot | null }>(res);
+  const startedAt = performance.now();
+  try {
+    const res = await fetch('/api/calls/latest', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data = await parseResponse<{ call: CallRoomSnapshot | null }>(res);
+    recordTelemetryEvent({
+      service: 'state',
+      endpoint: '/api/calls/latest',
+      engine: 'Supabase · zen_call_rooms',
+      httpStatus: res.status,
+      status: 'OK 200',
+      latencyMs: performance.now() - startedAt,
+    });
+    return data;
+  } catch (err) {
+    recordTelemetryEvent({
+      service: 'state',
+      endpoint: '/api/calls/latest',
+      engine: 'Supabase · zen_call_rooms',
+      httpStatus: (err as Error & { status?: number })?.status ?? 'ERR',
+      status: 'Error',
+      latencyMs: performance.now() - startedAt,
+      error: err instanceof Error ? err.message : 'Calls poll failed',
+    });
+    throw err;
+  }
 }
 
 export async function markGuestCallAnswered(roomId: string): Promise<void> {

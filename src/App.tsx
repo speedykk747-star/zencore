@@ -56,6 +56,7 @@ const DEFAULT_SETTINGS: FrontendSettings = {
   wordRevealSpeedMs: 45,
   defaultViewMode: 'hud',
   silenceTimeoutMs: 1800,
+  sttMode: 'gemini',
   macrodroidWebhookUrl: '',
   reminderLeadSeconds: 15,
 };
@@ -102,6 +103,7 @@ function normalizeSettings(raw: Partial<FrontendSettings> | null | undefined): F
       typeof raw.silenceTimeoutMs === 'number'
         ? Math.min(5000, Math.max(600, raw.silenceTimeoutMs))
         : DEFAULT_SETTINGS.silenceTimeoutMs,
+    sttMode: raw.sttMode === 'browser' ? 'browser' : 'gemini',
     macrodroidWebhookUrl:
       typeof raw.macrodroidWebhookUrl === 'string'
         ? raw.macrodroidWebhookUrl
@@ -235,6 +237,7 @@ function OperatorHud() {
       pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
       silenceTimeoutMs: settings.silenceTimeoutMs,
     });
+    engine.setSttMode(settings.sttMode === 'browser' ? 'browser' : 'gemini');
     voiceEngineRef.current = engine;
 
     return () => {
@@ -249,6 +252,7 @@ function OperatorHud() {
       pitch: settings.speechPitch !== DEFAULT_SETTINGS.speechPitch ? settings.speechPitch : undefined,
       silenceTimeoutMs: settings.silenceTimeoutMs,
     });
+    voiceEngineRef.current?.setSttMode(settings.sttMode === 'browser' ? 'browser' : 'gemini');
     persistClientSettings(settings);
   }, [settings]);
 
