@@ -634,19 +634,23 @@ export function DataDrawer({
                       <span className="text-[10px] uppercase tracking-wider text-zinc-500">
                         TEXT-TO-SPEECH (TTS)
                       </span>
-                      <span className="text-[10px] text-zinc-300">PRIMARY</span>
+                      <span className="text-[10px] text-zinc-300">PRIMARY · WASM</span>
                     </div>
                     <div className="text-xs text-zinc-100">
-                      Edge Neural (msedge-tts) ·{' '}
-                      <span className="text-zinc-300">
-                        {settings.voiceName && /^[a-z]{2}-[A-Z]{2}-/.test(settings.voiceName)
-                          ? settings.voiceName
-                          : 'en-GB-RyanNeural'}
+                      Piper (WASM) ·{' '}
+                      <span className="text-zinc-300">en_GB-northern_english_male-medium</span>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-500 tabular-nums">
+                      <span>
+                        Cold Load: {typeof telemetry.piperColdLoadMs === 'number' ? `${telemetry.piperColdLoadMs}ms` : 'OPFS Cached / Pending'}
+                      </span>
+                      <span>
+                        Inference: {telemetry.services.tts.lastLatencyMs !== null ? `${telemetry.services.tts.lastLatencyMs}ms` : '—'}
                       </span>
                     </div>
                     {showFallbacks && (
                       <div className="border-t border-zinc-900 pt-1.5 text-[10px] text-zinc-500">
-                        Fallback (on route error only): Browser window.speechSynthesis
+                        Fallbacks (on error only): msedge-tts (/api/zen/tts) → Browser speechSynthesis
                       </div>
                     )}
                   </div>
@@ -766,14 +770,14 @@ export function DataDrawer({
                         disabled={ttsTesting}
                         onClick={() => {
                           setTtsTesting(true);
-                          speakWithZenVoice('Edge neural voice route verified.', {
+                          speakWithZenVoice('Piper neural voice synthesis verified.', {
                             onEnd: () => setTtsTesting(false),
                           });
                         }}
                         className="inline-flex h-7 items-center gap-1.5 border border-zinc-700 bg-zinc-950 px-2.5 text-zinc-200 hover:border-red-500/70 hover:text-white disabled:opacity-40"
                       >
                         <Volume2 className="h-3 w-3 text-red-400" />
-                        <span>{ttsTesting ? 'SPEAKING…' : 'TEST TTS ROUTE'}</span>
+                        <span>{ttsTesting ? 'SPEAKING…' : 'TEST TTS'}</span>
                       </button>
 
                       <button
@@ -883,6 +887,24 @@ export function DataDrawer({
               <section aria-label="HUD Controls" className="space-y-4">
                 <div className="border-b border-zinc-800 pb-1.5 font-mono text-[10px] tracking-widest uppercase text-zinc-400">
                   HUD &amp; TIMING PREFERENCES
+                </div>
+
+                {/* Editable Send Trigger Word */}
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="zen-trigger-word"
+                    className="block font-mono text-[10px] uppercase tracking-wider text-zinc-400"
+                  >
+                    SEND TRIGGER WORD
+                  </label>
+                  <input
+                    id="zen-trigger-word"
+                    type="text"
+                    value={settings.triggerWord ?? 'zengo'}
+                    onChange={(e) => onUpdateSettings({ triggerWord: e.target.value })}
+                    placeholder="zengo"
+                    className="h-8 w-full border border-zinc-800 bg-zinc-950 px-2.5 font-mono text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-400 focus:outline-none"
+                  />
                 </div>
 
                 {/* Speech Silence Delay */}

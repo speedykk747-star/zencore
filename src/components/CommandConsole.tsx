@@ -25,6 +25,7 @@ interface CommandConsoleProps {
   viewMode: ViewMode;
   wordRevealSpeedMs: number;
   onTriggerListen: () => void;
+  onSubmitVoiceCapture?: () => void;
   onCancelCycle?: () => void;
   onToggleWakeMode: () => void;
   onToggleMute: () => void;
@@ -53,6 +54,7 @@ export function CommandConsole({
   viewMode,
   wordRevealSpeedMs,
   onTriggerListen,
+  onSubmitVoiceCapture,
   onCancelCycle,
   onToggleWakeMode,
   onToggleMute,
@@ -154,6 +156,10 @@ export function CommandConsole({
 
   function handleFormSubmit(e: FormEvent) {
     e.preventDefault();
+    if (voiceState.isAwakeCapturing) {
+      onSubmitVoiceCapture?.();
+      return;
+    }
     void submitText(input);
   }
 
@@ -461,7 +467,7 @@ export function CommandConsole({
 
             <button
               type="submit"
-              disabled={!displayedValue.trim() || isSending || voiceState.isAwakeCapturing}
+              disabled={(!displayedValue.trim() && !voiceState.isAwakeCapturing) || isSending}
               aria-label="Send command"
               className="flex h-11 shrink-0 items-center justify-center gap-2 bg-zinc-100 px-4 font-mono text-xs font-semibold uppercase tracking-wider text-black transition-colors hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-300 disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap"
             >

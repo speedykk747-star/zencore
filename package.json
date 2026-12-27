@@ -14,6 +14,7 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@huggingface/transformers": "^4.3.2",
+    "@mintplex-labs/piper-tts-web": "^1.0.5",
     "@moonshine-ai/moonshine-wasm": "^0.1.6",
     "@supabase/supabase-js": "^2.49.1",
     "@tailwindcss/vite": "^4.3.3",

@@ -1,4 +1,4 @@
-import { recordTelemetryEvent } from './telemetryStore';
+import { recordTelemetryEvent, setPiperColdLoadMs } from './telemetryStore';
 import type { SttEngineMode } from '../types/zen';
 
 export const ZEN_DEFAULT_VOICE_SETTINGS = {
@@ -228,8 +228,91 @@ function splitSentencesUnderLimit(text: string, maxLen = 195): string[] {
 
 let activeSpeechGeneration = 0;
 let activeTtsAbort: AbortController | null = null;
-let activeAudioEl: HTMLAudioElement | null = null;
+let sharedAudioEl: HTMLAudioElement | null = null;
 let activeAudioUrl: string | null = null;
+let piperWorker: Worker | null = null;
+let piperReqCounter = 0;
+const piperPending = new Map<
+  number,
+  { resolve: (res: { blob: Blob; inferenceMs: number; coldLoadMs: number | null }) => void; reject: (err: Error) => void }
+>();
+
+function getPiperWorker(): Worker {
+  if (!piperWorker) {
+    piperWorker = new Worker(new URL('../workers/piperTtsWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+    piperWorker.onmessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'ready' && typeof msg.coldLoadMs === 'number') {
+        setPiperColdLoadMs(msg.coldLoadMs);
+        return;
+      }
+      if (typeof msg.id === 'number') {
+        const pending = piperPending.get(msg.id);
+        if (!pending) return;
+        piperPending.delete(msg.id);
+        if (msg.type === 'audio' && msg.buffer instanceof ArrayBuffer) {
+          const blob = new Blob([msg.buffer], { type: msg.mimeType || 'audio/wav' });
+          pending.resolve({
+            blob,
+            inferenceMs: typeof msg.inferenceMs === 'number' ? msg.inferenceMs : 0,
+            coldLoadMs: typeof msg.coldLoadMs === 'number' ? msg.coldLoadMs : null,
+          });
+        } else {
+          pending.reject(new Error(typeof msg.error === 'string' ? msg.error : 'Piper TTS failed'));
+        }
+      }
+    };
+    piperWorker.onerror = (err) => {
+      for (const [, p] of piperPending) {
+        p.reject(new Error(err.message || 'Piper worker error'));
+      }
+      piperPending.clear();
+    };
+  }
+  return piperWorker;
+}
+
+export function hydratePiperTts(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    getPiperWorker().postMessage({ type: 'init' });
+  } catch {
+    // Ignore if Worker unavailable
+  }
+}
+
+async function synthesizePiperBlob(
+  text: string,
+  signal: AbortSignal,
+): Promise<{ blob: Blob; inferenceMs: number; coldLoadMs: number | null }> {
+  if (signal.aborted) throw new Error('Aborted');
+  const worker = getPiperWorker();
+  const id = ++piperReqCounter;
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      piperPending.delete(id);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    piperPending.set(id, {
+      resolve: (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      reject: (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    });
+
+    worker.postMessage({ type: 'synthesize', id, text });
+  });
+}
 
 export function cancelZenSpeech(): void {
   activeSpeechGeneration += 1;
@@ -237,12 +320,17 @@ export function cancelZenSpeech(): void {
     activeTtsAbort.abort();
     activeTtsAbort = null;
   }
-  if (activeAudioEl) {
-    activeAudioEl.onended = null;
-    activeAudioEl.onerror = null;
-    activeAudioEl.pause();
-    activeAudioEl.src = '';
-    activeAudioEl = null;
+  for (const [, p] of piperPending) {
+    p.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  piperPending.clear();
+
+  if (sharedAudioEl) {
+    sharedAudioEl.onended = null;
+    sharedAudioEl.onerror = null;
+    sharedAudioEl.pause();
+    sharedAudioEl.removeAttribute('src');
+    sharedAudioEl.load();
   }
   if (activeAudioUrl) {
     URL.revokeObjectURL(activeAudioUrl);
@@ -275,9 +363,9 @@ async function fetchEdgeTtsBlob(
   recordTelemetryEvent({
     service: 'tts',
     endpoint: '/api/zen/tts',
-    engine: `msedge-tts (${voice || 'en-GB-RyanNeural'})`,
+    engine: `msedge-tts (${voice || 'en-GB-RyanNeural'}) [Fallback]`,
     httpStatus: res.status,
-    status: 'OK 200',
+    status: 'Fallback',
     latencyMs: performance.now() - startedAt,
   });
   return blob;
@@ -289,15 +377,21 @@ function playAudioBlob(blob: Blob, signal: AbortSignal): Promise<void> {
       resolve();
       return;
     }
+    if (!sharedAudioEl) {
+      sharedAudioEl = new Audio();
+    }
+    const audio = sharedAudioEl;
+    if (activeAudioUrl) {
+      URL.revokeObjectURL(activeAudioUrl);
+      activeAudioUrl = null;
+    }
     const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    activeAudioEl = audio;
     activeAudioUrl = url;
+    audio.src = url;
 
     const cleanup = () => {
       audio.onended = null;
       audio.onerror = null;
-      if (activeAudioEl === audio) activeAudioEl = null;
       if (activeAudioUrl === url) {
         URL.revokeObjectURL(url);
         activeAudioUrl = null;
@@ -394,36 +488,52 @@ export function speakWithZenVoice(
       return;
     }
 
-    // Pre-fetch all sentences in parallel so sentence 1 plays immediately while 2+ buffer
-    const edgeVoice =
-      opts.voiceName && /^[a-z]{2}-[A-Z]{2}-/.test(opts.voiceName)
-        ? opts.voiceName
-        : 'en-GB-RyanNeural';
-    const prefetchPromises = chunks.map((chunk) =>
-      fetchEdgeTtsBlob(chunk, edgeVoice, controller.signal),
-    );
-
+    const edgeVoice = 'en-GB-RyanNeural';
     let fallbackProfile: ResolvedVoiceProfile | null = null;
     opts.onStart?.();
 
     for (let i = 0; i < chunks.length; i++) {
       if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
 
+      // Primary: Piper WASM Web Worker (en_GB-northern_english_male-medium)
       try {
-        const blob = await prefetchPromises[i];
+        const { blob, inferenceMs, coldLoadMs } = await synthesizePiperBlob(
+          chunks[i],
+          controller.signal,
+        );
+        if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+        if (typeof coldLoadMs === 'number') setPiperColdLoadMs(coldLoadMs);
+        recordTelemetryEvent({
+          service: 'tts',
+          endpoint: 'worker://piperWorker',
+          engine: 'Piper (WASM) · en_GB-northern_english_male-medium',
+          httpStatus: 200,
+          status: 'OK 200',
+          latencyMs: inferenceMs,
+        });
+        await playAudioBlob(blob, controller.signal);
+        continue;
+      } catch (piperErr) {
+        if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
+        console.warn('Piper WASM TTS failed, falling back to msedge-tts:', piperErr);
+      }
+
+      // Secondary fallback 1: msedge-tts server route
+      try {
+        const blob = await fetchEdgeTtsBlob(chunks[i], edgeVoice, controller.signal);
         if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
         await playAudioBlob(blob, controller.signal);
       } catch (err) {
         if (myGen !== activeSpeechGeneration || controller.signal.aborted) return;
-        console.warn('TTS route failed, falling back:', err);
+        console.warn('TTS route failed, falling back to browser speechSynthesis:', err);
         recordTelemetryEvent({
           service: 'tts',
-          endpoint: '/api/zen/tts',
+          endpoint: 'browser://speechSynthesis',
           engine: 'Browser Fallback (speechSynthesis)',
           httpStatus: 'FALLBACK',
           status: 'Fallback',
           latencyMs: 0,
-          error: err instanceof Error ? err.message : 'TTS route failed',
+          error: err instanceof Error ? err.message : 'TTS fallback',
         });
 
         if (!fallbackProfile) {
@@ -472,6 +582,26 @@ export interface VoiceCallbacks {
 
 const SLEEP_COMMAND_REGEX =
   /^(?:(?:zen|then|jen|sen|send|jain)[,.\s]*)?(?:sleep|go to sleep|turn off wake(?: mode)?|stop listening|mic off|disarm wake)[.!?]*$/i;
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function buildTriggerRegex(triggerWord = 'zengo'): RegExp {
+  const clean = String(triggerWord || 'zengo').trim().toLowerCase();
+  if (!clean || clean === 'zengo') {
+    return /\b(zengo|zen\s*-?\s*go|zengoh)\b/i;
+  }
+  return new RegExp(`\\b${escapeRegex(clean)}\\b`, 'i');
+}
+
+export function stripTriggerWord(text: string, regex: RegExp): string {
+  return text
+    .replace(new RegExp(regex.source, 'gi'), '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/[\s,.!?;:]+$/g, '')
+    .trim();
+}
 
 // Dedicated AudioWorklet DSP code executed on the audio rendering thread (128 samples per block @ 48kHz)
 const CLAP_WORKLET_CODE = `
@@ -569,6 +699,8 @@ export class ZenVoiceEngine {
   private sttPcmBuffer: Float32Array[] = [];
   private moonshineLoading = false;
   private sttMode: SttEngineMode = 'browser';
+  private triggerWord: string = 'zengo';
+  private isCanceled = false;
   private activeRequestId = 0;
   private sttAbortController: AbortController | null = null;
   private isTranscribing = false;
@@ -707,20 +839,24 @@ export class ZenVoiceEngine {
       this.latestLiveText = fullLive;
       this.callbacks.onTranscriptUpdate(fullLive);
 
-      if (finalChunk.trim() && this.committedBuffer) {
-        // Commit immediately on isFinal without waiting for Chrome's extra lag
+      const triggerRegex = buildTriggerRegex(this.triggerWord);
+      if (triggerRegex.test(fullLive)) {
+        this.committedBuffer = fullLive;
         this.commitCapturedCommand();
-      } else if (fullLive) {
-        this.resetSilenceTimer();
       }
     };
 
     rec.onend = () => {
       if (this.activeEngine !== 'native') return;
       this.isEngineCurrentlyRunning = false;
-      if (this.isAwakeCapturing && !this.isSpeaking) {
+      if (this.isAwakeCapturing && !this.isSpeaking && !this.isCanceled) {
         window.setTimeout(() => {
-          if (this.activeEngine !== 'native' || !this.isAwakeCapturing || this.isSpeaking) {
+          if (
+            this.activeEngine !== 'native' ||
+            !this.isAwakeCapturing ||
+            this.isSpeaking ||
+            this.isCanceled
+          ) {
             return;
           }
           try {
@@ -800,7 +936,7 @@ export class ZenVoiceEngine {
       this.sttWorker = worker;
 
       worker.onmessage = (event: MessageEvent) => {
-        if (this.activeEngine !== 'moonshine') return;
+        if (this.activeEngine !== 'moonshine' || this.isCanceled) return;
         const msg = event.data;
         if (msg?.type === 'result' && typeof msg.text === 'string') {
           const text = msg.text.trim();
@@ -808,7 +944,10 @@ export class ZenVoiceEngine {
           this.committedBuffer = [this.committedBuffer, text].filter(Boolean).join(' ').trim();
           this.latestLiveText = this.committedBuffer;
           this.callbacks.onTranscriptUpdate(this.committedBuffer);
-          this.commitCapturedCommand();
+          const triggerRegex = buildTriggerRegex(this.triggerWord);
+          if (triggerRegex.test(this.committedBuffer)) {
+            this.commitCapturedCommand();
+          }
         }
       };
 
@@ -1006,7 +1145,18 @@ export class ZenVoiceEngine {
     }
   }
 
+  public setTriggerWord(word: string) {
+    const clean = String(word || '').trim();
+    this.triggerWord = clean || 'zengo';
+  }
+
+  public submitManualVoiceCapture() {
+    if (!this.isAwakeCapturing) return;
+    this.commitCapturedCommand();
+  }
+
   public cancelActiveCycle() {
+    this.isCanceled = true;
     this.activeRequestId += 1;
     if (this.sttAbortController) {
       this.sttAbortController.abort();
@@ -1126,11 +1276,12 @@ export class ZenVoiceEngine {
             latencyMs,
           });
 
-          const text = String(data.text || '').trim();
+          const rawText = String(data.text || '').trim();
           this.isTranscribing = false;
           this.callbacks.onTranscriptUpdate('');
           this.emitState();
 
+          const text = stripTriggerWord(rawText, buildTriggerRegex(this.triggerWord));
           if (!text) return;
 
           if (SLEEP_COMMAND_REGEX.test(text)) {
@@ -1189,8 +1340,7 @@ export class ZenVoiceEngine {
       };
 
       recorder.start(250);
-      this.callbacks.onTranscriptUpdate('Listening…');
-      this.startVadMonitor(stream);
+      this.callbacks.onTranscriptUpdate(`Listening (stop or send when done)…`);
     } catch (err) {
       if (requestId !== this.activeRequestId) return;
       if (err instanceof Error && err.name === 'AbortError') return;
@@ -1265,6 +1415,7 @@ export class ZenVoiceEngine {
 
   private wakeForCommand() {
     if (this.isAwakeCapturing) return;
+    this.isCanceled = false;
     this.activeRequestId += 1;
     if (this.sttAbortController) {
       this.sttAbortController.abort();
@@ -1282,17 +1433,14 @@ export class ZenVoiceEngine {
     if (this.sttMode === 'gemini' && typeof MediaRecorder !== 'undefined') {
       void this.startMediaRecorderCapture(requestId);
       this.emitState();
-      this.resetSilenceTimer(Math.max(2400, this.silenceDelayMs));
     } else if (this.sttMode === 'moonshine') {
       this.activeEngine = 'moonshine';
       this.startActiveSttEngine();
       this.emitState();
-      this.resetSilenceTimer(2400);
     } else {
       this.activeEngine = 'native';
       this.startActiveSttEngine();
       this.emitState();
-      this.resetSilenceTimer(2400);
     }
   }
 
@@ -1322,7 +1470,8 @@ export class ZenVoiceEngine {
       return;
     }
 
-    const command = (this.committedBuffer || this.latestLiveText).trim();
+    const rawCommand = (this.committedBuffer || this.latestLiveText).trim();
+    const command = stripTriggerWord(rawCommand, buildTriggerRegex(this.triggerWord));
     this.committedBuffer = '';
     this.latestLiveText = '';
     this.isAwakeCapturing = false;
@@ -1331,7 +1480,7 @@ export class ZenVoiceEngine {
     this.stopActiveSttEngine();
     this.emitState();
 
-    if (!command) return;
+    if (!command || this.isCanceled) return;
 
     if (SLEEP_COMMAND_REGEX.test(command)) {
       void this.armWakeMode(false);

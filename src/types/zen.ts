@@ -13,6 +13,7 @@ export interface FrontendSettings {
   defaultViewMode: ViewMode;
   silenceTimeoutMs: number;
   sttMode?: SttEngineMode;
+  triggerWord?: string;
   macrodroidWebhookUrl?: string;
   reminderLeadSeconds?: number;
 }

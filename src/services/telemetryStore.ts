@@ -28,6 +28,7 @@ export interface TelemetryLogEntry {
 export interface TelemetrySnapshot {
   services: Record<TelemetryServiceKey, ServiceMetric>;
   logs: TelemetryLogEntry[];
+  piperColdLoadMs?: number | null;
 }
 
 const STORAGE_KEY = 'zen_telemetry_store';
@@ -59,8 +60,8 @@ function createDefaultServices(): Record<TelemetryServiceKey, ServiceMetric> {
     tts: {
       key: 'tts',
       label: 'TTS',
-      engine: 'msedge-tts (en-GB-RyanNeural)',
-      endpoint: '/api/zen/tts',
+      engine: 'Piper (WASM) · en_GB-northern_english_male-medium',
+      endpoint: 'worker://piperWorker',
       status: 'Idle',
       lastLatencyMs: null,
       requests: 0,
@@ -201,10 +202,19 @@ export function setActiveSttEngine(mode: 'browser' | 'moonshine' | 'gemini') {
   persistAndNotify();
 }
 
+export function setPiperColdLoadMs(ms: number) {
+  snapshot = {
+    ...snapshot,
+    piperColdLoadMs: Math.max(0, Math.round(ms)),
+  };
+  persistAndNotify();
+}
+
 export function clearTelemetry() {
   snapshot = {
     services: createDefaultServices(),
     logs: [],
+    piperColdLoadMs: null,
   };
   persistAndNotify();
 }

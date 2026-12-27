@@ -23,7 +23,7 @@ import {
   toggleTaskStatusApi,
   triggerHudBriefing,
 } from './services/apiClient';
-import { ZenVoiceEngine, resolveConsistentMaleVoice } from './services/voiceEngine';
+import { ZenVoiceEngine, hydratePiperTts, resolveConsistentMaleVoice } from './services/voiceEngine';
 import type {
   AuthStatusResponse,
   CallRoomSnapshot,
@@ -57,6 +57,7 @@ const DEFAULT_SETTINGS: FrontendSettings = {
   defaultViewMode: 'hud',
   silenceTimeoutMs: 1800,
   sttMode: 'browser',
+  triggerWord: 'zengo',
   macrodroidWebhookUrl: '',
   reminderLeadSeconds: 15,
 };
@@ -105,6 +106,10 @@ function normalizeSettings(raw: Partial<FrontendSettings> | null | undefined): F
         : DEFAULT_SETTINGS.silenceTimeoutMs,
     sttMode:
       raw.sttMode === 'gemini' || raw.sttMode === 'moonshine' ? raw.sttMode : 'browser',
+    triggerWord:
+      typeof raw.triggerWord === 'string' && raw.triggerWord.trim()
+        ? raw.triggerWord.trim()
+        : DEFAULT_SETTINGS.triggerWord,
     macrodroidWebhookUrl:
       typeof raw.macrodroidWebhookUrl === 'string'
         ? raw.macrodroidWebhookUrl
@@ -243,7 +248,9 @@ function OperatorHud() {
       silenceTimeoutMs: settings.silenceTimeoutMs,
     });
     engine.setSttMode(settings.sttMode ?? 'browser');
+    engine.setTriggerWord(settings.triggerWord ?? 'zengo');
     voiceEngineRef.current = engine;
+    hydratePiperTts();
 
     return () => {
       engine.dispose();
@@ -258,6 +265,7 @@ function OperatorHud() {
       silenceTimeoutMs: settings.silenceTimeoutMs,
     });
     voiceEngineRef.current?.setSttMode(settings.sttMode ?? 'browser');
+    voiceEngineRef.current?.setTriggerWord(settings.triggerWord ?? 'zengo');
     persistClientSettings(settings);
   }, [settings]);
 
@@ -841,6 +849,7 @@ function OperatorHud() {
               handleCancelActiveCycle();
               voiceEngineRef.current?.triggerImmediateListen();
             }}
+            onSubmitVoiceCapture={() => voiceEngineRef.current?.submitManualVoiceCapture()}
             onCancelCycle={handleCancelActiveCycle}
             onToggleWakeMode={() => voiceEngineRef.current?.armWakeMode(!voiceState.isWakeArmed)}
             onToggleMute={() => {
